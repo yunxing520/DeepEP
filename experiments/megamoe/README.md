@@ -11,6 +11,7 @@ MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
 | W8A8 推理 | `"fp8xfp8"` | `fp8_fp4_mega_moe` | 不支持 |
+| W4A4 推理（通用 MX） | `"fp4xfp4"` | `fp8_fp4_mega_moe`（BF16 输入） | 每卡 0～8 个 packed FP4 |
 | BF16 推理与训练 | `"bf16xbf16"` | `bf16_mega_moe` | 不支持 |
 
 ## 1. 输入、输出与公开接口
@@ -44,6 +45,8 @@ def fp8_fp4_mega_moe(
 | `timer` | 可选，仅 W4A8 支持。单独诊断时传入新分配的 `buffer.allocate_timer()` |
 
 `recipe/activation/activation_clamp/fast_math` 当前仅支持签名中的默认值。所有张量在 buffer 所在 NPU 上。
+`mma_type="fp4xfp4"` 使用 BF16 输入并在设备端量化为 MXFP4；路由与共享 GMM1/GMM2 走通用 MX 路径，
+权重保持 ND 打包的 FP4 与 E8M0 scale，不生成 NZ 布局，也不支持 optimized、URMA 和 timer。
 量化输入 buffer 是普通 NPU 存储。传入已有的 FP8 数据和 scale 时，`AIV_QUANT` 负责打包到通信区，不会再次量化。
 
 在测试或推理前调用 `w1, w2 = transform_weights_for_mega_moe(raw_w1, raw_w2)`，从原始 ND 权重准备输入。这一步不计入算子耗时。两种量化格式的原始布局如下。

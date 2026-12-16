@@ -33,7 +33,7 @@ def _extension():
         extension = importlib.import_module(__package__ + "._C")
     except ImportError as error:
         raise ImportError("Cannot load MegaMoE Beta: check matching Torch, torch_npu, CANN and SHMEM") from error
-    if getattr(extension, "api_protocol", None) != 9:
+    if getattr(extension, "api_protocol", None) != 10:
         raise RuntimeError("MegaMoE Python/native versions differ; rebuild and reinstall the complete Beta wheel")
     if getattr(extension, "jit_enabled", False):
         import os
@@ -81,6 +81,16 @@ def _check_fp4_weight_format(weight, name):
             f"got format={actual}, dtype={weight.dtype}, shape={tuple(weight.shape)}; "
             "call transform_weights_for_mega_moe on raw ND weights once"
         )
+
+
+MMA_MODES = {"fp8xfp8": 0, "fp8xfp4": 1, "fp4xfp4": 2}
+
+
+def _mma_mode(mma_type):
+    try:
+        return MMA_MODES[mma_type]
+    except KeyError as error:
+        raise ValueError(f"Unknown mma_type {mma_type!r}; expected one of {sorted(MMA_MODES)}") from error
 
 
 def _check_shared_fp8_weight_format(weight, name):
@@ -146,8 +156,8 @@ class SymmBuffer:
             integer("world_size", size, 2, 1024 if bf16 else 128)
             integer("ranks_per_node", ranks_per_node, 0, size)
             integer("timeout", timeout, 1, 3600 if bf16 else 300)
-            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "bf16xbf16"}:
-                raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8 or bf16xbf16 is supported")
+            if activation != "swiglu" or mma_type not in {"fp8xfp4", "fp8xfp8", "fp4xfp4", "bf16xbf16"}:
+                raise ValueError("Only SwiGLU with fp8xfp4, fp8xfp8, fp4xfp4 or bf16xbf16 is supported")
             if bf16:
                 if hidden % 256 or intermediate_hidden % 256:
                     raise ValueError("hidden must be divisible by 256; intermediate_hidden by 256")
@@ -200,8 +210,8 @@ class SymmBuffer:
                     if raw_urma_clos not in ("", "0", "1"):
                         raise ValueError("DEEPEP_MEGAMOE_URMA_CLOS must be 0 or 1")
                     urma_clos = raw_urma_clos == "1"
-            if mma_type != "fp8xfp4" and num_shared_experts:
-                raise ValueError("Shared experts currently require FP8xFP4 weights")
+            if mma_type not in {"fp8xfp4", "fp4xfp4"} and num_shared_experts:
+                raise ValueError("Shared experts require W4 weights (FP8xFP4 or FP4xFP4)")
             if type(route_weight_before_quant) is not bool or type(variable_token_counts) is not bool:
                 raise TypeError("route_weight_before_quant and variable_token_counts must be bool")
             if variable_token_counts and mma_type != "fp8xfp4":
@@ -351,7 +361,7 @@ class SymmBuffer:
                         num_experts // size,
                         size,
                         num_max_tokens_per_rank,
-                        mma_type == "fp8xfp4",
+                        _mma_mode(mma_type),
                         num_shared_experts,
                         ranks_per_node,
                         route_weight_before_quant,
@@ -464,7 +474,7 @@ class SymmBuffer:
                         self.num_experts // self.group.size(),
                         self.group.size(),
                         self.num_max_tokens_per_rank,
-                        self.mma_type == "fp8xfp4",
+                        _mma_mode(self.mma_type),
                         self.num_shared_experts,
                         self.ranks_per_node,
                         self.route_weight_before_quant,
@@ -512,7 +522,7 @@ class SymmBuffer:
                 self.num_experts // self.group.size(),
                 self.group.size(),
                 plan_max_tokens,
-                self.mma_type == "fp8xfp4",
+                _mma_mode(self.mma_type),
                 effective_shared,
                 self.ranks_per_node,
                 ext.ffts_config(),
@@ -912,6 +922,7 @@ def transform_weights_for_mega_moe(
     keep_planar: bool = True,
     layout: str = "auto",
     legacy_batch_size: int = 256,
+    mma_type: str = "fp8xfp4",
 ) -> tuple[WeightPair, WeightPair]:
     """Prepare raw ND weights and retain the planar GMM1 layout by default.
 
@@ -922,18 +933,25 @@ def transform_weights_for_mega_moe(
     to retain only the selected layout. With layout="auto" and packed FP4 shared
     weights, the first forward for each needed layout also caches a legacy
     projection. Prime those layouts before graph capture.
+
+    For FP4xFP4 (mma_type="fp4xfp4"), routed and shared GMM1/GMM2 use the generic
+    MX backend and stay plain ND-packed; no NZ prologue layout is required.
     """
     import torch
     import torch_npu
 
     if activation != "swiglu":
         raise NotImplementedError("Only SwiGLU is supported")
+    if mma_type not in MMA_MODES:
+        raise ValueError(f"Unknown mma_type {mma_type!r}; expected one of {sorted(MMA_MODES)}")
     if layout not in ("auto", "tiled", "legacy") or type(keep_planar) is not bool:
         raise ValueError("layout must be auto, tiled or legacy and keep_planar must be bool")
     integer("legacy_batch_size", legacy_batch_size, 1, 65536)
     from .weights import _expert_group, prepare_weights_for_mega_moe
 
     if _expert_group(l1_weights) is not None or _expert_group(l2_weights) is not None:
+        if mma_type == "fp4xfp4":
+            raise ValueError("fp4xfp4 requires plain ND-packed weight pairs; TensorList owners are not supported")
         owner = prepare_weights_for_mega_moe(l1_weights, l2_weights, shared=shared)
         return owner.l1, owner.l2
 
@@ -949,6 +967,8 @@ def transform_weights_for_mega_moe(
 
         b1, b2 = _maybe_bf16(l1_weights), _maybe_bf16(l2_weights)
         if b1 is not None or b2 is not None:
+            if mma_type == "fp4xfp4":
+                raise ValueError("fp4xfp4 requires packed FP4 weights with E8M0 scales, not bare BF16 weights")
             if b1 is None or b2 is None:
                 raise ValueError("Both projections must have the same weight dtype")
             w1_bf, w2_bf = b1[0], b2[0]
@@ -988,6 +1008,8 @@ def transform_weights_for_mega_moe(
             weight = weight.view(torch.uint8)
         if weight.dtype not in {torch.uint8, torch.float8_e4m3fn}:
             raise TypeError("Weights must be packed FP4 int8/uint8 or FP8 E4M3")
+        if mma_type == "fp4xfp4" and weight.dtype != torch.uint8:
+            raise TypeError("FP4xFP4 requires packed FP4 int8/uint8 weights, not FP8 E4M3")
         k = weight.shape[-1] * (2 if weight.dtype == torch.uint8 else 1)
         expected = (*weight.shape[:2], k // 64, 2)
         if k % 64:
@@ -1002,6 +1024,10 @@ def transform_weights_for_mega_moe(
             raise ValueError(f"{name}: expected E8M0 scales {expected} or raw packed int32 [E,N,K/128]")
         scale = scale.contiguous()
         if weight.dtype == torch.uint8:
+            if mma_type == "fp4xfp4":
+                # GMM1/GMM2 use the generic MX path; keep both weights plain ND-packed.
+                transformed.append((weight.contiguous(), scale))
+                continue
             if not shared:
                 is_gmm1 = name == "l1_weights"
                 fused = tiled or legacy_fused
@@ -1222,7 +1248,7 @@ def _run(
     else:
         w1, s1 = _pair(l1_weights, "l1_weights")
         w2, s2 = _pair(l2_weights, "l2_weights")
-        if w1.dtype == torch.uint8:
+        if w1.dtype == torch.uint8 and b.mma_type != "fp4xfp4":
             tiled = isinstance(l1_weights, _RoutedWeightPair) and l1_weights.tiled
             if tiled != (isinstance(l2_weights, _RoutedWeightPair) and l2_weights.tiled):
                 raise ValueError("Prepare both routed FP4 projections with the same layout")
@@ -1270,9 +1296,17 @@ def _run(
     elif b.num_shared_experts != 0:
         raise ValueError("Shared expert count does not match the buffer configuration")
 
-    expected_dtype = torch.uint8 if b.mma_type == "fp8xfp4" else torch.float8_e4m3fn
+    expected_dtype = torch.uint8 if b.mma_type in {"fp8xfp4", "fp4xfp4"} else torch.float8_e4m3fn
     if w1.dtype != expected_dtype:
         raise TypeError("Weight dtype differs from buffer mma_type")
+    if b.mma_type == "fp4xfp4":
+        # Keep the BF16 on-device quantization path; pre-quantized FP4 input is not wired yet.
+        if data.dtype != torch.bfloat16 or scales is not None:
+            raise TypeError("fp4xfp4 currently requires BF16 x without pre-quantized scales")
+        if isinstance(l1_weights, _RoutedWeightPair):
+            raise ValueError("fp4xfp4 GMM1 uses the plain ND-packed weight pair returned by transform")
+        if routed_owner is not None or shared_owner is not None:
+            raise ValueError("fp4xfp4 requires plain ND-packed weight pairs; TensorList owners are not supported")
     if any(t is not None and t.requires_grad for t in (data, scales, topk_weights, w1, s1, w2, s2, out, *shared)):
         raise NotImplementedError("MegaMoE Beta is inference-only")
     owner_bases = set()
@@ -1293,7 +1327,7 @@ def _run(
             raise TypeError("URMA topk_idx must be int32 or int64")
     elif topk_idx.dtype != torch.int32:
         raise TypeError("topk_idx must be int32; convert explicitly before timing")
-    if w1.dtype == torch.uint8:
+    if w1.dtype == torch.uint8 and b.mma_type != "fp4xfp4":
         _check_fp4_weight_format(w1, "l1_weights")
         _check_fp4_weight_format(w2, "l2_weights")
 
@@ -1305,7 +1339,13 @@ def _run(
         sw1, sw2 = shared[:2]
         if sw1.dtype != sw2.dtype:
             raise TypeError("Shared L1 and L2 weights must use the same dtype")
-        if real_torch and sw1.dtype == torch.bfloat16:
+        if b.mma_type == "fp4xfp4":
+            # fp4xfp4 shared weights stay plain ND-packed FP4 with E8M0 scales.
+            if sw1.dtype != torch.uint8:
+                raise TypeError("fp4xfp4 shared weights must be packed FP4 int8/uint8")
+            if shared[2] is None or shared[3] is None:
+                raise ValueError("fp4xfp4 shared weights require E8M0 scales")
+        elif real_torch and sw1.dtype == torch.bfloat16:
             shared_is_bf16 = True
             if shared[2] is not None or shared[3] is not None:
                 raise ValueError("BF16 shared weights must not carry scales")
@@ -1412,7 +1452,7 @@ def _run(
                 ):
                     (w1, s1), (w2, s2), routed_table = routed_owner.select_for_call("fused" if fused else "planar")
                     tiled = False
-                use_optimized = optimized and (tiled or w1.dtype == torch.float8_e4m3fn)
+                use_optimized = optimized and b.mma_type != "fp4xfp4" and (tiled or w1.dtype == torch.float8_e4m3fn)
                 call_shared = (None, None, None, None) if force_s0_mte else shared
                 if routed_table is not None or shared_table is not None:
                     native_args = (use_optimized, activation_clamp, routed_table, shared_table)

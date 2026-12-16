@@ -22,6 +22,8 @@ from deep_ep_experimental.megamoe.reference import (
     local_reference,
     make_weights,
     quantize_input,
+    quantize_input_fp4,
+    dequantize_input_fp4,
     unpack_weight,
 )
 
@@ -83,6 +85,38 @@ def test_parallel_chunked_matches_old_oracle(config, routing, check_tokens, shar
             np.testing.assert_allclose(a, c, atol=1e-8)
     if routing == "skewed":
         assert not parallel[1][1].any()  # 无本地专家仍需校验本 rank 收到的输出。
+
+
+@pytest.mark.parametrize("shared", [0, 1])
+def test_fp4_parallel_chunked_matches_old_oracle(config, shared):
+    config["model"]["num_shared_experts"] = shared
+    config["shared_weight_bits"] = 4
+    spec = golden.contract(config, 2, 7, "bf16", "balanced", 0, mma_type="fp4xfp4")
+    serial = golden.generate(config, spec, [0, 1], workers=1, chunk_tokens=256)
+    parallel = golden.generate(config, spec, [0, 1], workers=3, chunk_tokens=2)
+    model = config["model"]
+    local = model["num_experts"] // 2
+    selected = golden.token_indices(7, 0)
+    for rank in (0, 1):
+        x, ids, weights = inputs(config, rank, 7, "balanced", world=2)
+        x = dequantize_input_fp4(*quantize_input_fp4(x))
+        result = np.zeros_like(x)
+        for owner in range(2):
+            raw = make_weights(local, model["hidden"], model["intermediate_hidden"], config["seed"] + owner)
+            result += local_reference(x, ids, weights, *map(unpack_weight, raw), owner * local, fp4_activation=True)
+        if shared:
+            raw = make_weights(
+                shared, model["hidden"], model["intermediate_hidden"], config["seed"] + 100000, weight_bits=4
+            )
+            for w1, w2 in zip(*(unpack_weight(pair, weight_bits=4) for pair in raw)):
+                result += expert_forward(x, w1, w2, fp4_activation=True)
+        expected = bf16(result)
+        for a, b in zip(serial[rank], parallel[rank]):
+            np.testing.assert_array_equal(a, b)
+        np.testing.assert_array_equal(serial[rank][2], selected)
+        np.testing.assert_allclose(serial[rank][0], expected, atol=1e-8)
+    with pytest.raises(ValueError, match="requires bf16 input"):
+        golden.contract(config, 2, 7, "fp8", "balanced", 0, mma_type="fp4xfp4")
 
 
 def test_cache_reuse_invalidation_and_corruption(config, tmp_path, monkeypatch):

@@ -9,12 +9,14 @@ from deep_ep_experimental.megamoe.reference import (
     FP8_POSITIVE,
     bf16,
     dequantize_input,
+    dequantize_input_fp4,
     error_metrics,
     expert_forward,
     fp8_decode,
     fp8_encode,
     local_reference,
     quantize_input,
+    quantize_input_fp4,
     unpack_weight,
 )
 
@@ -43,6 +45,39 @@ def test_quant_block_scale_and_zero():
     codes, scale = quantize_input(np.zeros((1, 32), np.float32))
     assert not codes.any()
     assert not scale.any()
+
+
+def test_fp4_quant_block_scale_rounding_and_zero():
+    x = np.full((2, 64), 0.5, dtype=np.float32)
+    x[:, 32:] = 4.0
+    codes, scale = quantize_input_fp4(x)
+    np.testing.assert_array_equal(scale, [[124, 127], [124, 127]])
+    np.testing.assert_array_equal(codes, np.full((2, 64), 6, dtype=np.uint8))
+    np.testing.assert_array_equal(dequantize_input_fp4(codes, scale), x)
+    codes, scale = quantize_input_fp4(np.zeros((1, 32), np.float32))
+    assert not codes.any() and not scale.any()
+    # With block amax 4.0 the block scale is 1.0, so the remaining entries directly
+    # exercise E2M1 nearest-even ties.
+    tie = np.array(
+        [
+            [4.0, *([0.75] * 31)],
+            [4.0, *([1.25] * 31)],
+            [4.0, *([1.75] * 31)],
+        ],
+        dtype=np.float32,
+    )
+    codes, scales = quantize_input_fp4(tie)
+    decoded = dequantize_input_fp4(codes, scales)
+    np.testing.assert_array_equal(np.unique(decoded[0]), [1.0, 4.0])
+    np.testing.assert_array_equal(np.unique(decoded[1]), [1.0, 4.0])
+    np.testing.assert_array_equal(np.unique(decoded[2]), [2.0, 4.0])
+    np.testing.assert_array_equal(scales, np.full((3, 1), 127, dtype=np.uint8))
+    sat = np.array([[100.0] * 32 + [-100.0] * 32], dtype=np.float32)
+    codes, scales = quantize_input_fp4(sat)
+    np.testing.assert_array_equal(scales, [[131, 131]])
+    np.testing.assert_array_equal(
+        dequantize_input_fp4(codes, scales), np.array([[96.0] * 32 + [-96.0] * 32], dtype=np.float32)
+    )
 
 
 def test_fp4_nibble_and_scale_order():

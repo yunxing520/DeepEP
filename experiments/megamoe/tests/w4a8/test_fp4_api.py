@@ -10,6 +10,33 @@ from deep_ep_experimental.megamoe import api
 from api_test_support import DTYPES, Tensor, quantized_backend as quantized_backend, weights
 
 
+def test_fp4xfp4_public_workflow_uses_plain_nd_weights(backend):
+    b = api.SymmBuffer(backend.buffer.group, 4, 17, 2, 1024, 256, mma_type="fp4xfp4")
+    raw = (
+        (
+            Tensor(np.arange(2 * 512 * 512, dtype=np.uint8).reshape(2, 512, 512), "uint8"),
+            Tensor(np.full((2, 512, 16, 2), 127), "float8_e8m0fnu"),
+        ),
+        (
+            Tensor(np.arange(2 * 1024 * 128, dtype=np.uint8).reshape(2, 1024, 128), "uint8"),
+            Tensor(np.full((2, 1024, 4, 2), 127), "float8_e8m0fnu"),
+        ),
+    )
+    prepared = api.transform_weights_for_mega_moe(*raw, mma_type="fp4xfp4")
+    for (weight, scale), (raw_weight, raw_scale) in zip(prepared, raw):
+        assert weight.dtype == "uint8" and weight.npu_format == 2
+        np.testing.assert_array_equal(weight.data, raw_weight.data)
+        np.testing.assert_array_equal(scale.data, raw_scale.data)
+    y = Tensor(np.zeros((17, b.hidden)), "bfloat16")
+    x = Tensor(np.ones((17, b.hidden)), "bfloat16")
+    api.fp8_fp4_mega_moe(y, *prepared, b, x=x)
+    launch = [event[1] for event in backend.events if isinstance(event, tuple) and event[0] == "launch"][-1]
+    assert launch[4] is prepared[0][0] and launch[6] is prepared[0][1]
+    with pytest.raises(TypeError, match="requires BF16 x"):
+        api.fp8_fp4_mega_moe(y, *prepared, b)
+    b.destroy()
+
+
 @pytest.mark.parametrize("bf16", [False, True])
 def test_public_workflow_output_stats_timer_and_preparation_reuse(backend, bf16):
     b = backend.buffer

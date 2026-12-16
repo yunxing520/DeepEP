@@ -164,7 +164,7 @@ def quantized_backend(monkeypatch):
     monkeypatch.setattr(api, "_MegaRuntime", Runtime)
 
     class Plan:
-        def __init__(self, example, *args):
+        def __init__(self, example, *args, **kwargs):
             self.bs, self.workspace_bytes = example.shape[0], 4096
             self.workspace_tensor = args[-1] if args[-1] is not None else object()
             events.append(("prepare", self.bs))

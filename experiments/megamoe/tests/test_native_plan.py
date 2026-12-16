@@ -31,7 +31,7 @@ def test_local_plan_rejects_pre_quant_routing(native):
             experts=4,
             world=2,
             max_tokens=4,
-            is_a8w4=True,
+            mma_mode=1,
             shared_experts=0,
             ranks_per_node=2,
             ffts=0,
