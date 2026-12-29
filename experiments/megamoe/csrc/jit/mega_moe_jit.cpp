@@ -330,6 +330,25 @@ void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, co
     LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
 }
 
+void launch_ep64_clock(void* stream, void* base, void* samples, uint32_t rank, uint32_t pass, uint64_t ffts)
+{
+    EnsureMegaJit();
+    auto kernel = CompiledKernel("mega_moe_ep64_clock", R"(
+#define DEEPEP_EP64_REPLICA 1
+#include <kernels/mega_moe_ep64/clock.hpp>
+extern "C" __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_ep64_clock(
+    GM_ADDR base, GM_ADDR samples, uint32_t rank, uint32_t pass, uint64_t ffts)
+{
+    AscendC::InitSocState();
+    util_set_ffts_config(ffts);
+#ifdef __DAV_C310_VEC__
+    MegaMoeImpl::EP64::clockSamples(base, samples, rank, pass);
+#endif
+}
+)", false, true);
+    mte_jit->launch(kernel, MegaLaunchOptions(28, 248U * 1024U, stream), base, samples, rank, pass, ffts);
+}
+
 void launch_ep64_jit(void* stream, void* base, const std::array<void*, 10>& tensors,
                      uint32_t rank, uint32_t batch, uint32_t epoch, float clamp, uint64_t ffts, bool replica)
 {

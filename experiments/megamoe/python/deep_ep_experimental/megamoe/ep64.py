@@ -61,8 +61,10 @@ class EP64MXFP4:
         import torch
 
         self.runtime.ensure_alive()
-        if self.stream != torch.npu.current_stream() or torch.npu.is_current_stream_capturing():
-            raise RuntimeError("EP64 requires eager execution on the creating stream")
+        if self.stream != torch.npu.current_stream():
+            raise RuntimeError("EP64 requires the creating stream")
+        if torch.npu.is_current_stream_capturing() and len(self.counts) == LOCAL_EXPERTS:
+            raise RuntimeError("Graph capture requires the EP64 device-side generation counter")
         if self.epoch == 0xffffffff:
             raise RuntimeError("EP64 epochs exhausted, recreate the collective runtime")
         if x.ndim != 2 or x.shape[0] not in BATCHES:

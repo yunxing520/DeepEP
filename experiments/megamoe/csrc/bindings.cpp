@@ -63,6 +63,17 @@ PYBIND11_MODULE(_C, module)
     module.attr("ep64_workspace_bytes") = MegaMoeImpl::EP64::WorkspaceBytes;
     module.attr("ep64_replica_workspace_bytes") = MegaMoeImpl::EP64::ReplicaWorkspaceBytes;
     module.def("_ep64_mxfp4_forward", &Ep64Forward);
+    module.def("_ep64_clock", [](uint64_t address, uint64_t capacity, torch::Tensor samples, uint32_t pass) {
+        using namespace deepep::megamoe;
+        const auto stream = c10_npu::getCurrentNPUStream();
+        CheckTensor(samples, 3, "EP64 clock samples");
+        TORCH_CHECK(address && address % 512 == 0 && capacity >= MegaMoeImpl::EP64::ReplicaWorkspaceBytes &&
+                        aclshmem_n_pes() == 64 && samples.device().index() == stream.device_index() &&
+                        samples.scalar_type() == at::kLong && samples.sizes() == at::IntArrayRef({64, 64, 2}),
+                    "EP64 clock calibration requires the replica workspace and int64 [64,64,2] samples");
+        launch_ep64_clock(stream.stream(), reinterpret_cast<void*>(address), samples.data_ptr(), aclshmem_my_pe(),
+                          pass, shmemx_get_ffts_config());
+    });
     module.attr("api_protocol") = 19;
     module.attr("packtail_inbox_bytes") = deepep::megamoe_ep32::kPackTailInboxBytes;
     module.attr("ep32_protocol") = deepep::megamoe_ep32::kProtocol;

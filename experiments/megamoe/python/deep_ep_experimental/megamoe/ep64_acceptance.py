@@ -16,8 +16,7 @@ from .ep64_routes import LOGICAL
 from .mxfp4 import check_precision
 
 
-def check(group, op, batch, expected, counts, label, directory):
-    output = op.forward(*batch)
+def check(group, op, output, expected, counts, label, directory):
     torch.npu.synchronize()
     actual = output.float().cpu().numpy()
     metrics = check_precision(actual, expected.float().numpy())
@@ -49,19 +48,37 @@ def run(args, group):
     weights = projections(args.fixtures, rank)
     group.barrier('weights ready')
     op = EP64MXFP4(group, weights, redundant_experts=1)
+    timer = None
+    if args.cache_library:
+        from .ep64_perf import ReplayTimer
+        timer = ReplayTimer(op, group, args.cache_library, args.calls)
     for bs in args.bs:
+        graph = None
         for routing in args.routing:
             label = f'{routing}_{bs}'
             case = args.fixtures / label
             stats = json.loads((case / 'metrics.json').read_text())
             data = torch.load(case / f'{rank}.pt', weights_only=True)
-            batch = tuple(t.npu() for t in data[:4])
+            if graph is None:
+                batch = tuple(t.npu() for t in data[:4])
+            else:
+                for target, source in zip(batch, data[:4], strict=True):
+                    target.copy_(source)
             directory = args.output / label
             if rank == 0:
                 directory.mkdir()
                 (directory / 'route.json').write_text(json.dumps(stats, indent=2))
             group.barrier(f'{label} ready')
-            check(group, op, batch, *data[4:], label, directory)
+            output = op.forward(*batch)
+            if timer:
+                for _ in range(14):
+                    op.forward(*batch)
+                torch.npu.synchronize()
+                if graph is None:
+                    graph, captured_output = timer.capture(batch)
+                timer.measure(graph, bs, label, directory, args.replays)
+                output = captured_output
+            check(group, op, output, *data[4:], label, directory)
     op.close()
 
 
@@ -69,14 +86,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fixtures', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--cache-library', type=Path, help='Enable ACL Graph timing with libspot_cache_flush.so')
+    parser.add_argument('--calls', type=int, default=53)
+    parser.add_argument('--replays', type=int, default=4)
     parser.add_argument('--bs', type=int, nargs='+', choices=BATCHES, default=BATCHES)
     parser.add_argument('--routing', nargs='+', choices=('p99', 'balanced'), default=['p99', 'balanced'])
     args = parser.parse_args()
+    if args.calls <= 3 or args.replays < 1:
+        parser.error('At least four calls and one replay are required')
     torch.set_num_threads(1)
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
     group = StoreGroup.from_env()
     try:
-        run(args, group)
+        with torch.npu.stream(torch.npu.Stream()):
+            run(args, group)
     except BaseException as exc:
         group.abort(f'{type(exc).__name__}: {exc}')
         raise
