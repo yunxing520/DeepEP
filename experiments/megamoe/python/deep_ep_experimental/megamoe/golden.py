@@ -40,8 +40,11 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
     source = inspect.getsource(numerics) + inspect.getsource(reference) + inspect.getsource(inputs) + Path(__file__).read_text(encoding="utf-8")
     if config.get("liquid"):
         from . import liquid_quant
-        if input_kind not in ("bf16", "int8") or world != 32 or not 256 < bs <= 512:
-            raise ValueError("LiquidQuant reference requires BF16, EP32 and 257..512 tokens")
+        if world == 64 and input_kind == "int8":
+            from .ep64 import check_case
+            check_case(config["model"], bs)
+        elif input_kind not in ("bf16", "int8") or world != 32 or not 256 < bs <= 512:
+            raise ValueError("LiquidQuant requires EP32 with 257..512 tokens or EP64 Case 4 INT8")
         source += inspect.getsource(liquid_quant)
     if routing in ("random-balanced", "ref-balanced"):
         from .benchmark import ROUTING_SEED, _global_routes, random_balanced_indices

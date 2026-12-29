@@ -200,7 +200,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
     parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
-    parser.add_argument("--packtail", action="store_true", help="EP32 E640 S0 K128 bundled INT8 x INT4")
+    parser.add_argument("--packtail", action="store_true", help="EP32/EP64 E640 S0 K128 bundled INT8 x INT4")
     parser.add_argument("--liquid", action="store_true", help="EP32 calibrated INT8 x INT4")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
     parser.add_argument("--input", choices=("bf16", "fp8", "int8"), default="bf16")
@@ -242,6 +242,8 @@ def main():
 def run(args, config, group):
     from .backend import select_backend
 
+    if group.size() == 64 and getattr(args, "packtail", False):
+        return run_ep64(args, config, group)
     backend = select_backend(group, max(config["bs_values"]), int(os.environ["LOCAL_WORLD_SIZE"]))
     urma = backend == "urma"
     import torch
@@ -639,6 +641,102 @@ def run(args, config, group):
         import torch.distributed as dist
 
         dist.destroy_process_group()
+    group.close()
+
+
+def run_ep64(args, config, group):
+    """Four-host Case 4. Measure one fused URMA/RoCE kernel per invocation."""
+    import torch
+    from deep_ep._runtime import _host_boot_id
+    from .ep64 import EP64PackTail, HOSTS, LOCAL, LOCAL_EXPERTS, WORLD, check_case
+    from .golden import contract, load
+    from .liquid_quant import pack_ep32_fixture, quantize_activations
+    from .packtail import bundle
+    from .reference import make_weights
+    from .validation import collective_check
+
+    rank = group.rank()
+    config = dict(config, liquid=True)
+    model = config["model"]
+    collective_check(group, "EP64 Case 4", None, (
+        config, args.input, args.routing, args.mode, args.check_tokens, args.timer, args.dual_reference,
+    ))
+    if (args.input != "int8" or args.routing != "ref-balanced" or args.timer or args.dual_reference
+            or config.get("weight_mode", "tensor") != "tensor" or config.get("shared_dtype", "fp4") != "fp4"):
+        raise ValueError("EP64 PackTail requires INT8 ref-balanced dense fixtures and CPU Golden, timer off")
+    placement = group.all_gather(
+        (_host_boot_id(), int(os.environ["LOCAL_RANK"]), int(os.environ["LOCAL_WORLD_SIZE"])), "EP64 topology"
+    )
+    hosts = [placement[i * LOCAL][0] for i in range(HOSTS)]
+    if (len(set(hosts)) != HOSTS or not all(hosts)
+            or any(tuple(item) != (hosts[i // LOCAL], i % LOCAL, LOCAL) for i, item in enumerate(placement))):
+        raise ValueError("EP64 needs four distinct hosts, each with 16 consecutive ranks in local device order")
+    rank_dir = args.output_dir / f"rank_{rank}"
+    error = None
+    try:
+        for bs in config["bs_values"]:
+            check_case(model, bs)
+            if args.mode == "accuracy":
+                spec = contract(config, WORLD, bs, args.input, args.routing, args.check_tokens)
+                load(args.golden_dir, spec, rank)
+        if rank_dir.exists():
+            raise FileExistsError(f"Choose a new output directory: {rank_dir}")
+    except Exception as failure:
+        error = str(failure)
+    collective_check(group, "EP64 input and output paths", error)
+    rank_dir.mkdir(parents=True, exist_ok=False)
+    manifest = dict(config=config, ep_size=WORLD, rank=rank, ranks_per_node=LOCAL, mode=args.mode,
+                    backend="ep64_roce", device_communication="shmem_udma_roce", api="EP64PackTail",
+                    input=args.input, routing=args.routing,
+                    weights="PackTail K128 INT4", numerical_contract="liquid_k64_token_int8_v1")
+    (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    raw = make_weights(LOCAL_EXPERTS, model["hidden"], model["intermediate_hidden"], config["seed"] + rank)
+    projections = pack_ep32_fixture(raw)
+    del raw
+    group.barrier("EP64 weight preparation")
+    op = EP64PackTail(
+        group, (bundle(w, meta, i == 0) for i, (w, meta) in enumerate(projections)),
+        activation_clamp=config.get("activation_clamp", model.get("activation_clamp")),
+    )
+    del projections
+    seen = {}
+    for bs in config["bs_values"]:
+        repeat = seen.get(bs, 0)
+        seen[bs] = repeat + 1
+        case = rank_dir / (f"bs_{bs}_repeat{repeat}" if repeat else f"bs_{bs}")
+        case.mkdir()
+        x, ids, coeff = inputs(config, rank, bs, args.routing, world=WORLD)
+        codes, scales = quantize_activations(x)
+        batch = tuple(torch.from_numpy(value).npu() for value in (codes, scales, ids, coeff))
+        for _ in range(config["warmup"]):
+            op.forward(*batch)
+        torch.npu.synchronize()
+        group.barrier(f"EP64 warmup BS={bs}")
+        if args.mode == "accuracy":
+            output = op.forward(*batch)
+            reports = accuracy(config, rank, WORLD, bs, output, op.counts, args.check_tokens, args.routing,
+                               group=group, golden_dir=args.golden_dir, input_kind=args.input)
+            (case / "accuracy.json").write_text(json.dumps(reports, indent=2), encoding="utf-8")
+            if not all(item["passed"] for item in reports):
+                raise AssertionError(f"EP64 BS={bs}: see {case / 'accuracy.json'}")
+            if rank == 0:
+                print(f"[ACCURACY] EP64 BS={bs} all ranks passed", flush=True)
+        else:
+            events = [(torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True))
+                      for _ in range(config["iters"])]
+            for start, end in events:
+                start.record()
+                op.forward(*batch)
+                end.record()
+            torch.npu.synchronize()
+            durations = [start.elapsed_time(end) * 1000 for start, end in events]
+            report = summarize_rounds(group.all_gather(durations, f"EP64 forward BS={bs}"), LOCAL)
+            report.update(metric="ep64_forward_event_us", includes_route_planning=True,
+                          includes_weight_preparation=False)
+            (case / "performance.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            if rank == 0:
+                print(f"[PERF] EP64 BS={bs} rank-max-mean={report['rank_max_mean_us']:.3f}us", flush=True)
+    op.close()
     group.close()
 
 

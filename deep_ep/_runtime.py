@@ -30,6 +30,7 @@ class _MegaMoEProfile(NamedTuple):
 
 
 _MEGAMOE_PROFILES = {
+    "ep64": _MegaMoEProfile(1 << 30, True, True, (64,)),
     "ep32": _MegaMoEProfile(1 << 30, False, False, (32,)),
     "mte": _MegaMoEProfile(1 << 30, False, False, None),
     "urma": _MegaMoEProfile(32 << 30, True, True, (4, 8, 16)),
@@ -106,7 +107,7 @@ class Runtime:
         profile = None
         if self._megamoe:
             if self._megamoe_backend not in _MEGAMOE_PROFILES:
-                raise ValueError("MegaMoE backend must be mte or urma")
+                raise ValueError("MegaMoE backend must be mte, urma, ep32 or ep64")
             profile = _MEGAMOE_PROFILES[self._megamoe_backend]
         native = require_native("Runtime.__init__")
         self.ll_backend = os.environ.get("DEEPEP_LL_BACKEND", "mte")
@@ -147,7 +148,7 @@ class Runtime:
         self.bootstrap = bootstrap
         store_group = isinstance(group, StoreGroup)
         if self._megamoe and (group is None or udma or self.ll_backend == "rdma"):
-            raise ValueError("MegaMoE requires a ProcessGroup or StoreGroup and the MTE runtime")
+            raise ValueError("MegaMoE requires a ProcessGroup or StoreGroup and its own backend runtime")
         if store_group:
             if rank is not None or world_size is not None:
                 raise ValueError("Pass either group or rank/world_size, not both")
@@ -158,7 +159,7 @@ class Runtime:
         if self._megamoe:
             integer("world_size", size, 2, 128)
             if profile.world_sizes is not None and size not in profile.world_sizes:
-                raise ValueError("Selected MegaMoE backend requires EP4/EP8/EP16")
+                raise ValueError(f"Selected MegaMoE backend requires EP{'/EP'.join(map(str, profile.world_sizes))}")
             create = getattr(native, "create_megamoe_runtime", None)
             if create is None:
                 raise RuntimeError("Rebuild with DEEPEP_BUILD_MEGAMOE=ON")
@@ -179,7 +180,7 @@ class Runtime:
         npu = npu_api()
         self.device = npu.current_device()
         self.group = group
-        self.use_roce = self._megamoe and self._megamoe_backend == "ep32"
+        self.use_roce = self._megamoe and self._megamoe_backend in ("ep32", "ep64")
         self.host_coordinated = self.ll_backend == "rdma" or self.use_roce
         self.coordination_failed = False
         if self.host_coordinated and group is None:
@@ -216,8 +217,11 @@ class Runtime:
                 has_put_route = (
                     self.ll_backend == "rdma" and getattr(native, "low_latency_put_route_tag", None) == _PUT_ROUTE_TAG
                 )
+                qps = 0
+                if self.use_roce:
+                    qps = 8 if self._megamoe_backend == "ep64" else int(getattr(native, "megamoe_combine_qps", 0))
                 local_values.append(
-                    int(udma)
+                    int(udma or (self.use_roce and profile.udma))
                     + 2 * int(combine_only)
                     + 4 * int(dense_qps)
                     + 8 * int(use_1g_huge_pages)
@@ -226,7 +230,7 @@ class Runtime:
                     + 64 * int(profile is not None and profile.peer_access_check)
                     # Bit 5 distinguishes LL RDMA from MegaMoE. Keep each protocol's existing wire value.
                     + 128 * int(self.use_roce or has_put_route)
-                    + ((int(getattr(native, "megamoe_combine_qps", 0)) << 8) if self.use_roce else 0)
+                    + (qps << 8)
                 )
                 if store_group:
                     values = group.all_gather(local_values, "runtime configuration")
@@ -275,8 +279,8 @@ class Runtime:
                             )
                         devices[key] = peer_rank
                     if self._ranks_per_node == 16:
-                        if size not in (16, 32):
-                            raise ValueError("MegaMoE with ranks_per_node=16 supports EP16 or two-host EP32")
+                        if size not in (16, 32, 64):
+                            raise ValueError("MegaMoE with ranks_per_node=16 supports EP16, EP32 or EP64")
                         host_ranks = [[i for i, value in enumerate(values) if value[4] == host] for host in hosts]
                         expected = [list(range(start, start + 16)) for start in range(0, size, 16)]
                         if sorted(host_ranks) != expected:
@@ -367,7 +371,7 @@ class Runtime:
             raise RuntimeError("Use Buffer on its creating NPU device")
 
     def _roce_collective(self, operation):
-        # MegaMoE senders quiet QP1 before returning. Complete all compute and
+        # MegaMoE senders drain their QPs before returning. Complete all compute and
         # communication streams before any rank can release symmetric memory.
         # The generic SHMEM WORLD barrier directly reads remote GM and cannot
         # synchronize peers reachable only over RoCE.

@@ -330,6 +330,26 @@ void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, co
     LaunchMte(kernel, block_dim, ub_bytes, stream, args, tiling);
 }
 
+void launch_ep64_jit(void* stream, void* base, const std::array<void*, 10>& tensors,
+                     uint32_t rank, uint32_t batch, uint32_t epoch, float clamp, uint64_t ffts)
+{
+    EnsureMegaJit();
+    auto kernel = CompiledKernel("mega_moe_ep64_packtail", R"(
+#include <kernels/mega_moe_ep64/entry.hpp>
+extern "C" __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_ep64_packtail(
+    GM_ADDR base, GM_ADDR x, GM_ADDR scales, GM_ADDR ids, GM_ADDR weights,
+    GM_ADDR w1, GM_ADDR meta1, GM_ADDR w2, GM_ADDR meta2, GM_ADDR output, GM_ADDR counts,
+    uint32_t rank, uint32_t batch, uint32_t epoch, float clamp, uint64_t ffts)
+{
+    MegaMoeImpl::EP64::run(base, x, scales, ids, weights, w1, meta1, w2, meta2, output,
+                           counts, rank, batch, epoch, clamp, ffts);
+}
+)", false, true);
+    mte_jit->launch(kernel, MegaLaunchOptions(28, 248U * 1024U, stream), base, tensors[0], tensors[1],
+                    tensors[2], tensors[3], tensors[4], tensors[5], tensors[6], tensors[7], tensors[8],
+                    tensors[9], rank, batch, epoch, clamp, ffts);
+}
+
 // Benchmark only. The vector task and the following fused kernel share one stream.
 void drain_ep32_jit(uint32_t ub_bytes, void* stream, uint32_t peer)
 {

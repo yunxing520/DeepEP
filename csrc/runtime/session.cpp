@@ -90,11 +90,30 @@ std::string check_peer_access(int rank, int world, uint64_t required_transports)
     return {};
 }
 
+// Mixed URMA/RoCE jobs only require UDMA routes to the other cards on this host.
+// Query all four QPs. The SDK topology bitmap only reports reachability on QP0.
+std::string check_local_udma(int rank, const SessionOptions& options)
+{
+    const uint32_t width = options.udma_ranks_per_host;
+    const uint32_t first = rank / width * width;
+    for (uint32_t peer = first; peer < first + width; ++peer) {
+        if (peer == static_cast<uint32_t>(rank)) continue;
+        for (uint32_t qp = 0; qp < options.dedicated_peer_qps; ++qp) {
+            aclshmemx_net_layer_t layer{};
+            const int status = aclshmemx_get_qp_net_layer(ACLSHMEM_DATA_OP_UDMA, peer, qp, &layer);
+            if (status != ACLSHMEM_SUCCESS)
+                return "URMA route unavailable to local peer " + std::to_string(peer) + " QP " +
+                       std::to_string(qp) + " (status=" + std::to_string(status) + ")";
+        }
+    }
+    return {};
+}
+
 SessionOptions legacy_options(bool udma, bool megamoe, bool mpi, bool combine_only, bool use_1g_huge_pages)
 {
     if (megamoe && udma)
         throw std::invalid_argument("MegaMoE UDMA resources must be selected through its backend factory");
-    return SessionOptions{megamoe, udma, false,        megamoe ? (1ULL << 30) : ((1ULL << 63) - 1U),
+    return SessionOptions{megamoe, udma, 0,            megamoe ? (1ULL << 30) : ((1ULL << 63) - 1U),
                           0,       mpi,  combine_only, use_1g_huge_pages};
 }
 }  // namespace
@@ -122,8 +141,12 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
     const bool udma = options.udma;
     const bool megamoe = options.megamoe;
     megamoe_roce_ = options.roce_qps != 0;
-    if (megamoe_roce_ && (!megamoe || udma || size != 32))
-        throw std::invalid_argument("Hierarchical MegaMoE requires EP32 and the MTE/RoCE engines");
+    if (megamoe_roce_) {
+        const bool ep32 = size == 32 && !udma && !options.udma_ranks_per_host;
+        const bool ep64 = size == 64 && udma && options.udma_ranks_per_host == 16 && options.dedicated_peer_qps == 4;
+        if (!megamoe || (!ep32 && !ep64))
+            throw std::invalid_argument("Hierarchical MegaMoE requires EP32 MTE/RoCE or EP64 URMA/RoCE");
+    }
     const bool mpi = options.mpi;
     const bool combine_only = options.combine_only;
     const bool use_1g_huge_pages = options.use_1g_huge_pages;
@@ -206,7 +229,7 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
 #endif
     if (megamoe_roce_)
         attr.option_attr.data_op_engine_type =
-            static_cast<data_op_engine_type_t>(ACLSHMEM_DATA_OP_MTE | ACLSHMEM_DATA_OP_ROCE);
+            static_cast<data_op_engine_type_t>(attr.option_attr.data_op_engine_type | ACLSHMEM_DATA_OP_ROCE);
     attr.option_attr.shm_init_timeout = timeout;
     attr.option_attr.shm_create_timeout = timeout;
     attr.option_attr.control_operation_timeout = timeout;
@@ -237,10 +260,10 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
                   "aclshmemx_set_qp_num(EP16 URMA)");
         }
         if (megamoe_roce_) check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_ROCE, options.roce_qps), "MegaMoE RoCE QPs");
-        if (options.dedicated_peer_qp) {
-            // MegaMoE owns one UDMA QP per peer and does not use shared Clos
-            // SQs.  This branch is selected only by the MegaMoE factory.
-            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 1U), "aclshmemx_set_qp_num(MegaMoE)");
+        if (options.dedicated_peer_qps) {
+            // Each (peer, QP) has a distinct AIV owner, including on Clos routes.
+            check(aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, options.dedicated_peer_qps),
+                  "aclshmemx_set_qp_num(MegaMoE)");
             attr.runtime_config.udma_shared_jetty = ACLSHMEM_CONFIG_DISABLED;
             if (set_masks) check(set_masks(nullptr, 0U), "aclshmemx_set_udma_peer_qp_masks(clear, MegaMoE)");
         } else if (udma) {
@@ -300,7 +323,9 @@ Session::Session(int rank, int size, uint64_t bytes, const std::string& endpoint
         check(aclrtMemset(workspace_, allocation_bytes, 0, allocation_bytes), "aclrtMemset");
         init_trace(rank, "workspace memset return");
         if (staging_bytes) ll_rdma_stage_ = static_cast<uint8_t*>(workspace_) + workspace_bytes;
-        if (options.required_peer_transports) {
+        if (options.udma_ranks_per_host) {
+            peer_access_error_ = check_local_udma(rank, options);
+        } else if (options.required_peer_transports) {
             peer_access_error_ = check_peer_access(rank, size, options.required_peer_transports);
         }
         bytes_ = bytes;

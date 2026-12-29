@@ -266,6 +266,61 @@ UBX 双机测试使用下文的预量化输入和路由。对照为提交 `c2af7
 AIV0 在本地权重缓冲可复用后完成 SwiGLU 和中间量化，AIV1 继续推进通信。
 GMM2 的反向分核游标固定从 8 开始。两档共用同一分核规则。
 
+#### EP64 Case 4 · 四机各 16 卡
+
+分核表、同步时序、访存布局和逐 token 示例见 [EP64 单算子计算流水设计](EP64_PIPELINE.md)。
+
+64 个 rank 使用 `--packtail --input int8 --routing ref-balanced` 时选择 `ep64_roce`。
+每次前向启动一次 `mega_moe_ep64_packtail`，采用 28 AIC 和 56 AIV。
+配置为 Ascend 950、E640、S0、H4096、I1536、TopK8，支持 BS448 和 BS512。
+每卡持有连续 10 个专家，使用 320 MiB SHMEM 对称区。
+
+1. 同号卡之间通过 HNS_1825 RoCE 将 INT8 输入、逐行比例、专家 ID 和路由权重发往另三台机器。
+   每个远端网关分配 QP1–8，每个 QP 由一个 AIV 负责数据写入、提交和完成确认。
+2. 机内通过 SHMEM URMA（UDMA）GET 读取网关的逐行比例、专家 ID 和选中的 INT8 输入行。
+   每个机内对端使用 4 个独立 QP，按源机器编号分配。设备端统计各专家的来源直方图，计算行偏移并保留回传槽位。
+   均衡路由要求每卡的 10 个专家依次接收 `(BS × 8 + 9 - 本地专家编号) // 10` 行。
+   BS448 时为 358–359 行，BS512 时为 409–410 行，分成前 208 行和剩余行两块计算。
+3. AIV 在片上展开 K128 PackTail INT4 权重，AIC 执行两次 INT8 矩阵乘。
+   中间按 token 比例完成 SwiGLU 和 INT8 量化。
+4. 专家卡通过 URMA PUT 将 BF16 行写回机内网关，每条 QP 用强序 PUT 提交本轮完成标志。
+   网关按 TopK 权重累加为 FP32 部分和。
+   经 RoCE 回传后，源卡合并四份结果并输出 BF16。
+
+四机使用本分支构建相同的 MegaMoE wheel 和支持直连 UDMA、HNS_1825 RoCE 的 SHMEM SDK。
+初始化时每卡检查其余 15 张机内卡的 60 条 URMA 路由。
+在仓库根目录运行以下命令。各机 `NODE_RANK` 分别为 0、1、2、3，
+`MASTER_ADDR`、`MASTER_PORT` 和 `DEEPEP_SHMEM_ENDPOINT` 四机一致。
+`SHMEM_ADDR` 使用第 0 台机器的数据网 IPv4，`SHMEM_PORT` 使用独立空闲端口。
+各机先生成所需的 CPU Golden，再同时启动同一测试阶段。
+
+```bash
+DEEPEP_BUILD_MEGAMOE=ON DEEPEP_MEGAMOE_TIMER=OFF bash experiments/megamoe/scripts/build.sh --rdma-backend HNS_1825
+export DEEPEP_SHMEM_ENDPOINT="tcp://${SHMEM_ADDR}:${SHMEM_PORT}"
+export PYTHONSAFEPATH=1
+args=(--config e640 --bs-values 448,512 --input int8 --routing ref-balanced)
+first=$((16 * NODE_RANK))
+python -I -m deep_ep_experimental.megamoe.golden "${args[@]}" --liquid --ep-size 64 \
+    --ranks "$first-$((first + 15))" --golden-dir ep64-golden
+
+launch=(torchrun --nnodes=4 --nproc-per-node=16 --node-rank="$NODE_RANK"
+        --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT"
+        -m deep_ep_experimental.megamoe.benchmark --packtail)
+"${launch[@]}" "${args[@]}" --mode accuracy --golden-dir ep64-golden --output-dir ep64-accuracy
+"${launch[@]}" "${args[@]}" --mode perf --output-dir ep64-perf
+```
+
+直接调用时，使用 `StoreGroup.from_env()` 和每卡两组 `packtail.bundle` 返回值创建
+`ep64.EP64PackTail(group, projections)`。所有 rank 按相同顺序和 BS 在创建时的流上
+以 eager 模式调用 `forward(codes, scales, ids, weights)`，最后集体调用 `close()`。
+输入分别为连续的 INT8 [BS,4096]、FP32 [BS]、INT32 [BS,8] 和 FP32 [BS,8]。
+每轮可以更换符合上述配额的路由。设备端检查 ID 范围和专家行数，越界或配额不符会触发 trap。
+
+`rank_N/bs_B/accuracy.json` 记录 Golden 对照和设备端专家计数校验结果。
+`performance.json` 使用 NPU Event 测量包含路由、计算和通信的单次前向。
+默认预热 15 轮、采样 30 轮，`rank_max_mean_us` 取后 15 轮每轮最慢 rank 的平均值。
+四机实测精度、通信稳定性和耗时待验证。
+
 #### 原生 decode 与构建
 
 原生计划可用时，BF16 输入在同一 kernel 内完成 MX 量化、打包和同步，再由路由和共享投影读取。入口名以 `mega_moe_ep32_bf16_mx` 开头。S0 跳过共享输入写入，有共享时原生计划要求 FP8 权重。共享 FP4 走普通 EP32，BF16 共享权重仅 URMA 支持。

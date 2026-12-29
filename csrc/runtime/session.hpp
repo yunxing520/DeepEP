@@ -20,13 +20,14 @@ namespace deepep {
 struct SessionOptions {
     bool megamoe = false;
     bool udma = false;
-    bool dedicated_peer_qp = false;
+    uint32_t dedicated_peer_qps = 0;
     uint64_t maximum_bytes = (1ULL << 63) - 1U;
     uint64_t required_peer_transports = 0;
     bool mpi = false;
     bool combine_only = false;
     bool use_1g_huge_pages = false;
     unsigned roce_qps = 0;
+    uint32_t udma_ranks_per_host = 0;
 };
 
 // The framework owns ACL initialization, device and context. Only this workspace

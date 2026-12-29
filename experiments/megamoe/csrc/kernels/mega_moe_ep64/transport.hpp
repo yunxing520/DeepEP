@@ -1,0 +1,153 @@
+#pragma once
+
+#include "layout.hpp"
+#include "kernels/mega_moe_ep32/common/mega_moe_roce.hpp"
+
+namespace MegaMoeImpl::EP64 {
+using namespace AscendC;
+#ifdef __DAV_C310_VEC__
+static_assert(ACLSHMEM_UDMA_SUPPORTED && !ACLSHMEM_RELAY_SUPPORTED,
+              "EP64 requires direct-mode Ascend 950 UDMA");
+template<class T>
+__aicore__ inline GlobalTensor<T> gm(GM_ADDR ptr)
+{
+    GlobalTensor<T> tensor;
+    tensor.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(ptr));
+    return tensor;
+}
+
+template<class T>
+__aicore__ inline LocalTensor<T> ub(uint32_t offset, uint32_t count)
+{
+    return LocalTensor<T>(TPosition::VECCALC, offset, count);
+}
+
+template<HardEvent Event>
+__aicore__ inline void fence()
+{
+    SetFlag<Event>(6);
+    WaitFlag<Event>(6);
+}
+
+// Synchronous DMA, used only with complete 32-byte blocks. The caller can
+// immediately reuse the staging area, including for a different pipe.
+__aicore__ inline void copy(GM_ADDR dst, GM_ADDR src, uint32_t bytes)
+{
+    auto tmp = ub<uint8_t>(0, bytes);
+    DataCopy(tmp, gm<uint8_t>(src), bytes);
+    fence<HardEvent::MTE2_MTE3>();
+    DataCopy(gm<uint8_t>(dst), tmp, bytes);
+    fence<HardEvent::MTE3_MTE2>();
+}
+
+struct Gateway {
+    GM_ADDR base;
+    uint32_t rank, batch, epoch, worker;
+
+    __aicore__ inline uint32_t host() const { return rank / Lanes; }
+    __aicore__ inline uint32_t lane() const { return rank % Lanes; }
+
+    // Both addresses use the caller's symmetric base. The SDK translates the
+    // GET source or PUT destination. Self transfers stay on this card.
+    __aicore__ inline void fetch(LocalRoute route, uint32_t dst, uint32_t src, uint32_t bytes) const
+    {
+        if (route.peer == rank) {
+            copy(base + dst, base + src, bytes);
+            return;
+        }
+        aclshmemx_udma_qp_get_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
+            base + dst, base + src, nullptr, bytes, route.peer, route.qp);
+    }
+
+    __aicore__ inline void drain(LocalRoute route) const
+    {
+        if (route.peer != rank) aclshmemx_udma_qp_quiet(route.peer, route.qp);
+    }
+
+    __aicore__ inline void returnRow(LocalRoute route, uint32_t dst, uint32_t src) const
+    {
+        if (route.peer == rank) {
+            copy(base + dst, base + src, H * 2);
+            return;
+        }
+        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
+            base + dst, base + src, nullptr, H * 2, route.peer, route.qp);
+    }
+
+    __aicore__ inline void signal(LocalRoute route, uint32_t offset) const
+    {
+        aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_SO>(
+            base + offset, base + Sequence, nullptr, 32, route.peer, route.qp);
+        drain(route);
+    }
+
+    // A rank is the gateway for its device index on each of the other three
+    // hosts. One AIV owns a (peer, QP) pair through PUT, commit and CQ drain.
+    template<bool Return>
+    __aicore__ inline void exchange() const
+    {
+        const uint32_t remote = worker / Stripes;
+        if (remote >= Hosts || remote == host()) return;
+        const uint32_t peer = remote * Lanes + lane(), stripe = worker % Stripes;
+        const auto packet = transfer(Return, host(), remote, stripe, batch);
+        auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
+        RocePutBytes(base + packet.dst, base + packet.src, packet.bytes, peer, scratch, stripe + 1);
+        RocePublishCommit(base + packet.commit, base + Sequence, peer, scratch, stripe + 1);
+        RoceFinishOutstanding(peer, scratch, stripe + 1);
+        RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
+                       epoch, peer, scratch, stripe + 1);
+    }
+
+    // Only after all RoCE stripes arrive may local peers start their GETs.
+    // The worker for source host 0 also owns QP0 on this peer.
+    __aicore__ inline void publishInputs() const
+    {
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<true>();
+        if (worker < Lanes && worker != lane()) {
+            const auto route = localRoute(rank, worker);
+            signal(route, LocalFlags + lane() * Line);
+            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + LocalFlags + worker * Line),
+                           epoch, route.peer);
+        }
+        SyncAll<true>();
+    }
+
+    // The same worker posts all rows and the SO commit on each QP. Empty
+    // routes also signal. Post both sources before waiting on either peer.
+    __aicore__ inline void finishReturns() const
+    {
+        for (uint32_t source = worker; source < World; source += Vectors) {
+            const auto route = localRoute(rank, source);
+            if (route.peer != rank) signal(route, route.commit);
+        }
+        for (uint32_t source = worker; source < World; source += Vectors) {
+            const auto route = localRoute(rank, source);
+            if (route.peer != rank)
+                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + route.wait), epoch, route.peer);
+        }
+        SyncAll<true>();
+    }
+
+    __aicore__ inline void publish(GM_ADDR x, GM_ADDR scales, GM_ADDR ids, GM_ADDR weights) const
+    {
+        auto* packet = base + Inputs + host() * InputBytes;
+        for (uint32_t t = worker; t < batch; t += Vectors) copy(packet + t * H, x + t * H, H);
+        auto* meta = packet + batch * H;
+        if (worker == 0) {
+            auto seq = ub<uint32_t>(16384, 8);
+            seq.SetValue(0, epoch);
+            fence<HardEvent::S_MTE3>();
+            DataCopy(gm<uint32_t>(base + Sequence), seq, 8);
+        }
+        if (worker == 1) copy(meta, scales, batch * 4);
+        if (worker == 2) copy(meta + batch * 4, ids, batch * TopK * 4);
+        if (worker == 3) copy(meta + batch * (4 + TopK * 4), weights, batch * TopK * 4);
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<true>();
+        exchange<false>();
+        publishInputs();
+    }
+};
+#endif
+}  // namespace MegaMoeImpl::EP64

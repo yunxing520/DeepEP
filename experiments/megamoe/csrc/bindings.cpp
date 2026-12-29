@@ -2,7 +2,9 @@
 // Modified by SimpleBright_Man 2026
 
 #include "forward.hpp"
+#include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "csrc_ep32/forward.hpp"
+#include "kernels/mega_moe_ep64/layout.hpp"
 #include "common/megamoe_combine_config.hpp"
 #include "jit/mega_moe_jit.hpp"
 #include "shmem.h"
@@ -11,9 +13,51 @@
 
 namespace py = pybind11;
 
+namespace {
+void Ep64Forward(uint64_t address, uint64_t capacity, uint32_t epoch, float clamp,
+                 const std::array<torch::Tensor, 10>& tensors)
+{
+    using namespace deepep::megamoe;
+    TORCH_CHECK(address && address % 512 == 0 && capacity >= MegaMoeImpl::EP64::WorkspaceBytes && epoch != 0,
+                "EP64 requires a 512-byte aligned 320 MiB SHMEM workspace and a nonzero epoch");
+    TORCH_CHECK(aclshmem_n_pes() == 64, "EP64 requires 64 SHMEM PEs");
+    const auto stream = c10_npu::getCurrentNPUStream();
+    std::array<void*, 10> pointers{};
+    auto check = [&](size_t index, at::ScalarType dtype, at::IntArrayRef shape) {
+        const auto& t = tensors[index];
+        CheckTensor(t, shape.size(), "EP64 tensor");
+        TORCH_CHECK(t.device().index() == stream.device_index() && t.scalar_type() == dtype &&
+                        t.sizes() == shape && reinterpret_cast<uintptr_t>(t.data_ptr()) % 32 == 0,
+                    "Invalid EP64 tensor at index ", index, ", expected ", dtype, " ", shape, " on current NPU");
+        pointers[index] = t.data_ptr();
+    };
+    const auto batch = tensors[0].size(0);
+    TORCH_CHECK(batch == 448 || batch == 512, "EP64 supports BS448/512");
+    check(0, at::kChar, {batch, 4096});
+    check(1, at::kFloat, {batch});
+    check(2, at::kInt, {batch, 8});
+    check(3, at::kFloat, {batch, 8});
+    check(4, at::kByte, {10, 3072, 4096 / 128 * 68});
+    check(5, at::kByte, {10, 3072, 4096 / 64, 2});
+    check(6, at::kByte, {10, 4096, 1536 / 128 * 68});
+    check(7, at::kByte, {10, 4096, 1536 / 64, 2});
+    check(8, at::kBFloat16, {batch, 4096});
+    check(9, at::kInt, {16});
+    if (epoch == 1) {
+        const auto platform = GetPlatformInfo();
+        TORCH_CHECK(platform.block_dim == 28 && platform.aiv == 56 && platform.ub >= 248U * 1024U,
+                    "EP64 PackTail requires 28 AIC / 56 AIV and 248 KiB UB");
+    }
+    launch_ep64_jit(stream.stream(), reinterpret_cast<void*>(address), pointers, aclshmem_my_pe(),
+                    batch, epoch, clamp, shmemx_get_ffts_config());
+}
+}  // namespace
+
 PYBIND11_MODULE(_C, module)
 {
     using deepep::megamoe::Plan;
+    module.attr("ep64_workspace_bytes") = MegaMoeImpl::EP64::WorkspaceBytes;
+    module.def("_ep64_forward", &Ep64Forward);
     module.attr("api_protocol") = 19;
     module.attr("packtail_inbox_bytes") = deepep::megamoe_ep32::kPackTailInboxBytes;
     module.attr("ep32_protocol") = deepep::megamoe_ep32::kProtocol;
