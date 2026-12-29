@@ -268,6 +268,54 @@ GMM2 的反向分核游标固定从 8 开始。两档共用同一分核规则。
 
 #### EP64 Case 4 · 四机各 16 卡
 
+##### 每卡 10 个原始专家和 1 个副本
+
+`ep64_acceptance` 验证 E640、704 个物理槽、H4096、I1536、TopK8。每卡第 11 槽复制下一卡第一个专家的两组权重，末卡循环到首卡。
+`EP64MXFP4(..., redundant_experts=1)` 接收按 `rank * 11 + slot` 编号的物理路由。路由生成器逐行校验逻辑专家唯一性，按整行打乱后分给各源卡。
+每卡实际收到的行数按专家分别向上对齐到 16 行后总计应在 8192 行以内，每个 AIV 最多处理 4096 条路由。
+两次投影直接使用 MXFP4，FC1 前的 H256 RotateQuant 由上游执行，FC2 前的 H256 RotateQuant 由配对 AIV 完成。INT8 用于 Combine 回传。
+
+在已配置 Ascend 950、CANN、Torch 和 torch_npu 的四台机器上，从仓库根目录分别构建。以下命令适用于全新工作目录，`GOLDEN` 指向提供的 `w4a4_mxfp4_rot_op_golden.py`。
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+python -m venv --system-site-packages .venv
+source .venv/bin/activate
+git submodule update --init --recursive
+# 256 CPU 机器的 virtualTopology.xml 含 71 字符 affinity，需提高所锁定 SHMEM 的解析上限。
+git -C third-party/shmem apply ../patches/shmem-topology-affinity.patch
+python scripts/build_shmem.py --allow-local-changes --rdma-backend HNS_1825
+export SHMEM_ROOT="$PWD/third-party/shmem/install/shmem" CATLASS_ROOT="$PWD/third-party/catlass"
+torch_site=$(python -c 'import torch, pathlib; print(pathlib.Path(torch.__file__).parents[1])')
+export LD_LIBRARY_PATH="$SHMEM_ROOT/lib:$torch_site/torch_npu/lib:$torch_site/torch/lib:$LD_LIBRARY_PATH"
+export CXXFLAGS="-Wno-error=unused-function" DEEPEP_MEGAMOE_TIMER=OFF
+bash experiments/megamoe/scripts/build.sh --rdma-backend HNS_1825
+git clone https://gitcode.com/LiuZonggu/moe-comm-bench.git bench
+git -C bench checkout afdbe6701cbc1c3e1d59c8926a8e0e84ca8f11cf
+cmake -S bench/kernels/cache_flush -B bench/build -DCMAKE_ASC_ARCHITECTURES=dav-3510
+cmake --build bench/build -j 4
+export PYTHONSAFEPATH=1
+export PYTHONPATH="$PWD/bench/src:$(python -c 'import os; print(":".join(filter(None,os.getenv("PYTHONPATH","").split(":"))))')"
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+python -m deep_ep_experimental.megamoe.ep64_golden --golden "$GOLDEN" --output golden64 --workers 12
+```
+
+四机分别设置 `NODE_RANK=0..3`，共用首机的 `MASTER_ADDR`、空闲端口 `MASTER_PORT` 和另一个端口 `SHMEM_PORT`。IPv6 地址使用 `tcp6://[地址]:端口`，IPv4 地址使用 `tcp://地址:端口`。四机同时启动，每次使用新的 `RUN_DIR`。
+
+```bash
+export DEEPEP_SHMEM_ENDPOINT="tcp6://[$MASTER_ADDR]:$SHMEM_PORT"
+launch=(python -m torch.distributed.run --nnodes=4 --nproc-per-node=16 --node-rank="$NODE_RANK"
+        --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" -m deep_ep_experimental.megamoe.ep64_acceptance
+        --fixtures golden64 --output "$RUN_DIR")
+"${launch[@]}" --cache-library bench/build/libspot_cache_flush.so --calls 53 --replays 6
+```
+
+省略 `--cache-library` 可单独验精度。性能模式按 BS 捕获图，两种路由复用原输入地址。每次回放按 L2 分核读、D2D、CMO、输入预取、64 KiB NOP、设备时钟等待、融合算子顺序执行。以放行到后继读时钟任务的间隔计时，包含任务切换开销。每次回放丢弃前三次调用，逐轮取 64 卡最大耗时，再统计 P50、P99 及 `64 × BS / 平均耗时`。`p99` 目录表示满足十项约束的合成非均衡路由，`p99_us` 是实测耗时分位数。
+
+加 `--trace` 可单独采集 28 个 AIC 和 56 个 AIV 的分段时间戳。将四机 `RUN_DIR` 中各 rank 的文件合并，运行 `python experiments/megamoe/scripts/plot_ep64.py "$RUN_DIR"` 生成 `stages.pdf` 和 `stages.json`。打点图以各阶段最晚完成时刻的差值表示耗时。正式时延和吞吐取关闭打点的 `performance.json`。
+
+##### 每卡 10 个原始专家
+
 阶段二使用 `--config ep64 --mxfp4 --input mxfp4 --routing ref-balanced`，每次前向启动一个
 `mega_moe_ep64_mxfp4` 混合内核。模型为 E640、S0、H4096、I1536、TopK8。
 每张 Ascend 950 持有连续 10 个专家，申请 208 MiB SHMEM 对称区。
