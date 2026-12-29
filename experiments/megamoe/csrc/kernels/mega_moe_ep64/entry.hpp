@@ -124,6 +124,7 @@ struct Router : Gateway {
             fence<HardEvent::MTE3_S>();
         }
         PipeBarrier<PIPE_ALL>();
+        trace.mark(4);
         SyncAll<true>();
         DataCopy(hist, gm<uint32_t>(base + Histogram), World * 16);
         fence<HardEvent::MTE2_S>();
@@ -148,6 +149,7 @@ struct Router : Gateway {
             DataCopy(gm<uint32_t>(counts), offsets, 16);
             fence<HardEvent::MTE3_S>();
         }
+        trace.mark(5);
         for (uint32_t source = worker; source < World; source += Vectors) {
             const auto route = localRoute(rank, source);
             const uint32_t end = source + Vectors < World ? begin[source / Vectors + 1] : used;
@@ -170,8 +172,11 @@ struct Router : Gateway {
             }
         }
         // All remote GETs must complete before the mixed-core GMM1 barrier.
+        trace.mark(6);
         for (uint32_t source = worker; source < World; source += Vectors)
             drain(localRoute(rank, source));
+        trace.mark(7);
+        trace.counter(18, used);
     }
 
     // Overlap the return schedule with GMM2. The gateway counts outbound
@@ -231,9 +236,13 @@ struct Router : Gateway {
         asc_sync_intra_arrive(PIPE_MTE3, empty);
         ProjectionCursor<true, PairRows> cursor{reinterpret_cast<__gm__ uint32_t*>(counts), batch};
         ProjectionJob block;
+        uint64_t active = 0, rows = 0;
         for (uint32_t job = worker / 2 + subBlock * Cubes; cursor.next(job, block); job += Vectors) {
             asc_sync_intra_wait(PIPE_MTE2, PairFull);
             fence<HardEvent::MTE2_V>();
+#ifdef DEEPEP_EP64_TRACE
+            const auto startCycle = GetSystemCycle();
+#endif
             for (uint32_t start = 0; start < block.count; start += QuantRows) {
                 const uint32_t left = block.count - start;
                 tile.rowLoopCount = left < QuantRows ? left : QuantRows;
@@ -250,7 +259,13 @@ struct Router : Gateway {
                 rotateQuantH256(hidden, tile.rowLoopCount, base + Hidden + offset / 2,
                                 base + HiddenScale + offset / ScaleGroup);
             }
+#ifdef DEEPEP_EP64_TRACE
+            active += GetSystemCycle() - startCycle;
+            rows += block.count;
+#endif
         }
+        trace.counter(19, active);
+        trace.counter(20, rows);
     }
 
     __aicore__ inline void combine(GM_ADDR output, uint32_t packetCount) const
@@ -292,10 +307,14 @@ struct Router : Gateway {
             fence<HardEvent::MTE3_V>();
             returnRow(localRoute(rank, source), Returned + slot * PacketBytes, send);
         }
+        trace.mark(13);
         finishReturns();
+        trace.mark(14);
         exchange<true>(packetCount);
+        trace.mark(15);
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
+        trace.mark(16);
         auto order = ub<uint32_t>(0, TopK);
         for (uint32_t t = worker; t < batch; t += Vectors) {
             fence<HardEvent::S_MTE2>();
@@ -336,6 +355,15 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
 {
     InitSocState();
     util_set_ffts_config(ffts);
+    StageTrace trace{};
+#ifdef DEEPEP_EP64_TRACE
+    uint32_t core = GetBlockIdx();
+#ifdef __DAV_C310_CUBE__
+    core += Vectors;
+#endif
+    trace.row = reinterpret_cast<__gm__ uint64_t*>(counts + 64) + core * 24;
+    trace.mark(0);
+#endif
 #ifdef __DAV_C310_VEC__
     if constexpr (Replica) {
         // A captured graph replays the same launch arguments. Advance the
@@ -344,26 +372,32 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
         if (!epoch) trap();
         SyncAll<true>();
     }
-    Router router{{base, rank, batch, epoch, static_cast<uint32_t>(GetBlockIdx())}};
+    Router router{{base, rank, batch, epoch, static_cast<uint32_t>(GetBlockIdx()), trace}};
     router.publish(x, xScale, ids, weights);
     router.dispatch(counts);
 #endif
     rendezvous();
+    trace.mark(8);
 #ifdef __DAV_C310_CUBE__
     groupedGemm<H, 2 * I>(base + Dispatch, base + DispatchScale, w1, meta1, nullptr, batch, counts);
 #elif defined(__DAV_C310_VEC__)
     router.activate(clamp, counts);
 #endif
+    trace.mark(9);
     rendezvous();
+    trace.mark(10);
 #ifdef __DAV_C310_CUBE__
     groupedGemm<I, H>(base + Hidden, base + HiddenScale, w2, meta2, base + Down, batch, counts);
 #elif defined(__DAV_C310_VEC__)
     const uint32_t packetCount = router.planReturns();
 #endif
+    trace.mark(11);
     rendezvous();
+    trace.mark(12);
 #ifdef __DAV_C310_VEC__
     router.combine(output, packetCount);
 #endif
     PipeBarrier<PIPE_ALL>();
+    trace.mark(17);
 }
 }  // namespace MegaMoeImpl::EP64

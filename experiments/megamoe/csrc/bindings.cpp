@@ -46,14 +46,15 @@ void Ep64Forward(uint64_t address, uint64_t capacity, uint32_t epoch, float clam
     check(6, at::kByte, {slots, 4096, 1536 / 2});
     check(7, at::kByte, {slots, 4096, 1536 / 32});
     check(8, at::kBFloat16, {batch, 4096});
-    check(9, at::kInt, {16});
+    const bool trace = tensors[9].numel() != 16;
+    check(9, at::kInt, {trace ? 16 + 84 * 24 * 2 : 16});
     if (epoch == 1) {
         const auto platform = GetPlatformInfo();
         TORCH_CHECK(platform.block_dim == 28 && platform.aiv == 56 && platform.ub >= 248U * 1024U,
                     "EP64 MXFP4 requires 28 AIC / 56 AIV and 248 KiB UB");
     }
     launch_ep64_jit(stream.stream(), reinterpret_cast<void*>(address), pointers, aclshmem_my_pe(),
-                    batch, epoch, clamp, shmemx_get_ffts_config(), slots == 11);
+                    batch, epoch, clamp, shmemx_get_ffts_config(), slots == 11, trace);
 }
 }  // namespace
 

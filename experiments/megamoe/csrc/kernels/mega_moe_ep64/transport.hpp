@@ -5,6 +5,27 @@
 
 namespace MegaMoeImpl::EP64 {
 using namespace AscendC;
+
+// Trace rows follow the 16 int32 count entries in a separate diagnostic launch.
+// No global stores, clock reads or extra barriers in the timing binary.
+struct StageTrace {
+    __gm__ uint64_t* row;
+
+    __aicore__ inline void mark(uint32_t index) const
+    {
+#ifdef DEEPEP_EP64_TRACE
+        WriteGmBypassDCache(row + index, static_cast<uint64_t>(GetSystemCycle()));
+#endif
+    }
+
+    __aicore__ inline void counter(uint32_t index, uint64_t value) const
+    {
+#ifdef DEEPEP_EP64_TRACE
+        WriteGmBypassDCache(row + index, value);
+#endif
+    }
+};
+
 #ifdef __DAV_C310_VEC__
 static_assert(ACLSHMEM_UDMA_SUPPORTED && !ACLSHMEM_RELAY_SUPPORTED,
               "EP64 requires direct-mode Ascend 950 UDMA");
@@ -43,6 +64,7 @@ __aicore__ inline void copy(GM_ADDR dst, GM_ADDR src, uint32_t bytes)
 struct Gateway {
     GM_ADDR base;
     uint32_t rank, batch, epoch, worker;
+    StageTrace trace;
 
     __aicore__ inline uint32_t host() const { return rank / Lanes; }
     __aicore__ inline uint32_t lane() const { return rank % Lanes; }
@@ -155,8 +177,11 @@ struct Gateway {
         }
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
+        trace.mark(1);
         exchange<false>();
+        trace.mark(2);
         publishInputs();
+        trace.mark(3);
     }
 };
 #endif

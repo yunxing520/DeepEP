@@ -15,7 +15,7 @@ from .ep64 import WORLD
 
 
 class ReplayTimer:
-    def __init__(self, op, group, library, calls):
+    def __init__(self, op, group, library, calls, trace=False):
         self.group = group
         self.op = op
         self.calls = calls
@@ -36,6 +36,9 @@ class ReplayTimer:
         self.releases = torch.zeros((calls, 2), dtype=torch.int64, device=self.device)
         self.ends = torch.zeros_like(self.releases)
         self.samples = torch.zeros((WORLD, 64, 2), dtype=torch.int64, device=self.device)
+        self.trace = None
+        if trace:
+            self.trace = torch.zeros((calls, 16 + 84 * 24 * 2), dtype=torch.int32, device=self.device)
         self.pass_id = 0
         t0 = self.now()
         wall = time.monotonic_ns()
@@ -80,7 +83,8 @@ class ReplayTimer:
                 if self.sleep(self.targets.data_ptr(), i, self.releases[i].data_ptr(),
                               self.rate * 15_000_000, self.stream.npu_stream):
                     raise RuntimeError('SleepUntilPtr failed')
-                output = self.op.forward(*batch)
+                trace = None if self.trace is None else self.trace[i]
+                output = self.op.forward(*batch, trace_buffer=trace)
                 if self.read(0, self.ends[i].data_ptr(), 0, self.stream.npu_stream):
                     raise RuntimeError('Clock read failed')
         return graph, output
@@ -111,6 +115,12 @@ class ReplayTimer:
             if report is None:
                 interval *= 2
                 continue
+            if self.trace is not None:
+                path = directory / 'trace' / f'rank_{self.group.rank()}'
+                path.mkdir(exist_ok=True, parents=True)
+                stamps = self.trace[3:, 16:].contiguous().view(torch.int64).reshape(-1, 84, 24)
+                np.savez_compressed(path / f'{len(rounds)}.npz', cycles=stamps.cpu().numpy(),
+                                    release=self.releases[3:, 1].cpu().numpy(), rate=self.rate)
             rounds.append(report)
             if len(rounds) == replays:
                 break
@@ -122,6 +132,7 @@ class ReplayTimer:
                       replay=rounds, mean_us=float(durations.mean()), p50_us=float(np.median(durations)),
                       p99_us=float(np.percentile(durations, 99)), tokens_per_s=WORLD * bs * 1e6 / durations.mean())
         if self.group.rank() == 0:
-            (directory / 'performance.json').write_text(json.dumps(result, indent=2))
+            filename = 'performance.json' if self.trace is None else 'diagnostics.json'
+            (directory / filename).write_text(json.dumps(result, indent=2))
             print(f"[PERF] {label} p50={result['p50_us']:.2f} p99={result['p99_us']:.2f} "
                   f"tokens/s={result['tokens_per_s']:.1f} rate={self.rate} interval={interval}", flush=True)

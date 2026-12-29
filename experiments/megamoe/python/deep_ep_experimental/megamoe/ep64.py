@@ -56,7 +56,7 @@ class EP64MXFP4:
         # Every peer must finish zeroing its symmetric heap before the first PUT.
         self.runtime.barrier()
 
-    def forward(self, x, x_scale, ids, weights):
+    def forward(self, x, x_scale, ids, weights, *, trace_buffer=None):
         """Dispatch H256 E2M1 codes and UE8M0 scales using rank-major physical slot IDs."""
         import torch
 
@@ -78,8 +78,9 @@ class EP64MXFP4:
                 or not x_scale.is_contiguous()):
             raise ValueError("Expected contiguous H256 E2M1 [B,2048] and UE8M0 [B,128] byte tensors")
         output = torch.empty((len(x), HIDDEN), dtype=torch.bfloat16, device=self.stats.device)
+        stats = self.stats if trace_buffer is None else trace_buffer
         self.launch(self.address, self.runtime.capacity, self.epoch + 1, self.clamp,
-                    (x, x_scale, ids, weights, *self.projections, output, self.stats))
+                    (x, x_scale, ids, weights, *self.projections, output, stats))
         self.epoch += 1
         return output
 

@@ -16,12 +16,12 @@ from .ep64_routes import LOGICAL
 from .mxfp4 import check_precision
 
 
-def check(group, op, output, expected, counts, label, directory):
+def check(group, actual_counts, output, expected, counts, label, directory):
     torch.npu.synchronize()
     actual = output.float().cpu().numpy()
     metrics = check_precision(actual, expected.float().numpy())
     metrics['rank'] = group.rank()
-    metrics['counts_equal'] = torch.equal(op.counts.cpu().long(), counts)
+    metrics['counts_equal'] = torch.equal(actual_counts.cpu().long(), counts)
     metrics['passed'] = bool(metrics['passed'] and metrics['counts_equal'])
     reports = group.all_gather(metrics, f'{label} correctness')
     if group.rank() == 0:
@@ -51,7 +51,7 @@ def run(args, group):
     timer = None
     if args.cache_library:
         from .ep64_perf import ReplayTimer
-        timer = ReplayTimer(op, group, args.cache_library, args.calls)
+        timer = ReplayTimer(op, group, args.cache_library, args.calls, args.trace)
     for bs in args.bs:
         graph = None
         for routing in args.routing:
@@ -70,7 +70,11 @@ def run(args, group):
                 (directory / 'route.json').write_text(json.dumps(stats, indent=2))
             group.barrier(f'{label} ready')
             output = op.forward(*batch)
+            actual_counts = op.counts
             if timer:
+                if args.trace:
+                    op.forward(*batch, trace_buffer=timer.trace[0])
+                    actual_counts = timer.trace[-1, :len(op.counts)]
                 for _ in range(14):
                     op.forward(*batch)
                 torch.npu.synchronize()
@@ -78,7 +82,7 @@ def run(args, group):
                     graph, captured_output = timer.capture(batch)
                 timer.measure(graph, bs, label, directory, args.replays)
                 output = captured_output
-            check(group, op, output, *data[4:], label, directory)
+            check(group, actual_counts, output, *data[4:], label, directory)
     op.close()
 
 
@@ -89,11 +93,14 @@ def main():
     parser.add_argument('--cache-library', type=Path, help='Enable ACL Graph timing with libspot_cache_flush.so')
     parser.add_argument('--calls', type=int, default=53)
     parser.add_argument('--replays', type=int, default=4)
+    parser.add_argument('--trace', action='store_true', help='Record per-core stage cycles on a diagnostic graph')
     parser.add_argument('--bs', type=int, nargs='+', choices=BATCHES, default=BATCHES)
     parser.add_argument('--routing', nargs='+', choices=('p99', 'balanced'), default=['p99', 'balanced'])
     args = parser.parse_args()
     if args.calls <= 3 or args.replays < 1:
         parser.error('At least four calls and one replay are required')
+    if args.trace and not args.cache_library:
+        parser.error('--trace requires --cache-library')
     torch.set_num_threads(1)
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))
     group = StoreGroup.from_env()
