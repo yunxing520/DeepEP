@@ -138,6 +138,35 @@ constexpr AscendC::Reg::CastTrait RoundInt = {AscendC::Reg::RegLayout::UNKNOWN, 
 constexpr AscendC::Reg::CastTrait ExpandInt = {AscendC::Reg::RegLayout::UNKNOWN, AscendC::Reg::SatMode::NO_SAT,
     AscendC::Reg::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
 
+// Load only the experts selected by this token. The first row initializes
+// the register accumulator, and the peak is reduced before spilling the sum.
+__simd_vf__ inline void foldPeak(__ubuf__ bfloat16_t* rows, __ubuf__ float* coefficients,
+                                uint16_t count, __ubuf__ float* sum)
+{
+    using namespace AscendC::Reg;
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> peak, value, weight, acc;
+    RegTensor<bfloat16_t> src;
+    Duplicate(peak, 0.f);
+    for (uint16_t i = 0; i < H / 64; ++i) {
+        LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(src, rows + i * 64);
+        Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(value, src, mask);
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(weight, coefficients);
+        Mul(acc, value, weight, mask);
+        for (uint16_t j = 1; j < count; ++j) {
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(src, rows + j * H + i * 64);
+            Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(value, src, mask);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(weight, coefficients + j);
+            Mul(value, value, weight, mask);
+            Add(acc, acc, value, mask);
+        }
+        StoreAlign(sum + i * 64, acc, mask);
+        Abs(value, acc, mask);
+        Max(peak, peak, value, mask);
+    }
+    StoreAlign(sum + H, peak, mask);
+}
+
 // Scale belongs to the full FP32 contribution of one expert rank for one token.
 // Keep the original zero scale in the trailer, clamp only the divisor.
 __simd_vf__ inline void encode(__ubuf__ float* sum, __ubuf__ int8_t* packet)
@@ -145,12 +174,7 @@ __simd_vf__ inline void encode(__ubuf__ float* sum, __ubuf__ int8_t* packet)
     using namespace AscendC::Reg;
     auto mask = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> peak, value, scale, divisor;
-    Duplicate(peak, 0.f);
-    for (uint16_t i = 0; i < H / 64; ++i) {
-        LoadAlign(value, sum + i * 64);
-        Abs(value, value, mask);
-        Max(peak, peak, value, mask);
-    }
+    LoadAlign(peak, sum + H);
     ReduceMax(peak, peak, mask);
     Duplicate(peak, peak, mask);
     Duplicate(divisor, 127.f);

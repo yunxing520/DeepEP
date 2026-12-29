@@ -292,10 +292,9 @@ struct Router : Gateway {
     {
         auto routes = ub<uint32_t>(RoutesUB, MaxSlots);
         auto coeff = ub<float>(WeightsUB, MaxSlots);
-        auto sum = ub<float>(8192, H);
-        auto tmp = ub<float>(24576, H);
-        auto value = ub<bfloat16_t>(40960, H);
-        auto packet = ub<uint8_t>(49152, PacketBytes);
+        auto sum = ub<float>(8192, H + 64);
+        auto value = ub<bfloat16_t>(32768, TopK * H);
+        auto packet = ub<uint8_t>(98304, PacketBytes);
         auto* payload = reinterpret_cast<__ubuf__ int8_t*>(packet.GetPhyAddr());
         auto* acc = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
         uint32_t i = 0;
@@ -304,20 +303,18 @@ struct Router : Gateway {
             const uint32_t key = routes.GetValue(i) & ((1U << RowShift) - 1);
             const uint32_t source = key >> SlotBits;
             const uint32_t slot = source / Lanes * MaxSlots + key % MaxSlots;
-            Duplicate(sum, 0.0f, H);
-            PipeBarrier<PIPE_V>();
+            const uint32_t first = i;
             do {
-                DataCopy(value, gm<bfloat16_t>(base + Down + (routes.GetValue(i) >> RowShift) * H * 2), H);
-                fence<HardEvent::MTE2_V>();
-                Cast(tmp, value, RoundMode::CAST_NONE, H);
-                PipeBarrier<PIPE_V>();
-                Muls(tmp, tmp, coeff.GetValue(i), H);
-                PipeBarrier<PIPE_V>();
-                Add(sum, sum, tmp, H);
-                fence<HardEvent::V_MTE2>();
-                PipeBarrier<PIPE_V>();
+                const uint32_t inputRow = routes.GetValue(i) >> RowShift;
+                DataCopy(value[(i - first) * H], gm<bfloat16_t>(base + Down + inputRow * H * 2), H);
                 ++i;
             } while (i < used && (routes.GetValue(i) & ((1U << RowShift) - 1)) == key);
+            fence<HardEvent::MTE2_V>();
+            asc_vf_call<foldPeak>(reinterpret_cast<__ubuf__ bfloat16_t*>(value.GetPhyAddr()),
+                                  reinterpret_cast<__ubuf__ float*>(coeff.GetPhyAddr()) + first,
+                                  static_cast<uint16_t>(i - first), acc);
+            fence<HardEvent::V_MTE2>();
+            PipeBarrier<PIPE_V>();
             asc_vf_call<encode>(acc, payload);
             fence<HardEvent::V_MTE3>();
             const uint32_t send = Send + row * PacketBytes;
