@@ -150,6 +150,10 @@ struct Router : Gateway {
             fence<HardEvent::MTE3_S>();
         }
         trace.mark(5);
+        // A source's equal-token hits are consecutive and have identical H256
+        // payloads. Reuse the first completed row locally for later experts.
+        auto duplicates = ub<uint32_t>(8192, MaxSlots);
+        uint32_t copies = 0;
         for (uint32_t source = worker; source < World; source += Vectors) {
             const auto route = localRoute(rank, source);
             const uint32_t end = source + Vectors < World ? begin[source / Vectors + 1] : used;
@@ -159,6 +163,7 @@ struct Router : Gateway {
                 for (uint32_t s = 0; s < source; ++s) prefix += hist.GetValue(s * 16 + e);
                 offsets.SetValue(e, prefix);
             }
+            uint32_t prevToken = MaxBatch, prevRow = 0;
             for (uint32_t i = begin[source / Vectors]; i < end; ++i) {
                 const uint32_t record = routes.GetValue(i);
                 const uint32_t e = (record >> RowShift) / Pitch;
@@ -166,6 +171,12 @@ struct Router : Gateway {
                 if (row >= Rows) trap();
                 routes.SetValue(i, (record & ((1U << RowShift) - 1)) | (row << RowShift));
                 const uint32_t t = token.GetValue(i);
+                if (Replica && t == prevToken) {
+                    duplicates.SetValue(copies++, (row << 16) | prevRow);
+                    continue;
+                }
+                prevToken = t;
+                prevRow = row;
                 fetch(route, Dispatch + row * CodeBytes, route.input + t * CodeBytes, CodeBytes);
                 fetch(route, DispatchScale + row * ScaleBytes, route.input + batch * CodeBytes + t * ScaleBytes,
                       ScaleBytes);
@@ -175,6 +186,12 @@ struct Router : Gateway {
         trace.mark(6);
         for (uint32_t source = worker; source < World; source += Vectors)
             drain(localRoute(rank, source));
+        for (uint32_t i = 0; i < copies; ++i) {
+            const uint32_t pair = duplicates.GetValue(i);
+            const uint32_t dst = pair >> 16, src = pair & 65535;
+            copy(base + Dispatch + dst * CodeBytes, base + Dispatch + src * CodeBytes, CodeBytes);
+            copy(base + DispatchScale + dst * ScaleBytes, base + DispatchScale + src * ScaleBytes, ScaleBytes);
+        }
         trace.mark(7);
         trace.counter(18, used);
     }
