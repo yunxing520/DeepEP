@@ -54,7 +54,7 @@ struct PairedCopy : Base {
 // Both operands are K-contiguous E2M1, with one E8M0 byte per 32 K values.
 // Each tile spans all of K so the accumulator is rounded only once by FIX.
 template<uint32_t K, uint32_t N, uint32_t M>
-__aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch)
+__aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch, GM_ADDR counts)
 {
     using Arch = Catlass::Arch::Ascend950;
     using Row = Catlass::layout::RowMajor;
@@ -78,8 +78,9 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
     Block mm(resource);
     auto a = tensor<F4>(x, layoutA);
     auto sa = tensor<Scale>(sx, scaleA);
-    for (uint32_t job = AscendC::GetBlockIdx(); job < projectionJobs(first, batch); job += Cubes) {
-        const auto block = projectionJob(first, batch, job);
+    ProjectionCursor<first, M> cursor{reinterpret_cast<__gm__ uint32_t*>(counts), batch};
+    ProjectionJob block;
+    for (uint32_t job = AscendC::GetBlockIdx(); cursor.next(job, block); job += Cubes) {
         auto b = tensor<F4>(w + block.expert * N * K / 2, layoutB);
         auto sb = tensor<Scale>(sw + block.expert * N * K / 32, scaleB);
         auto ta = GetTile(a, tla::MakeCoord(block.row, 0), tla::MakeShape(block.count, K));
@@ -106,11 +107,11 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
 }
 
 template<uint32_t K, uint32_t N>
-__aicore__ inline void groupedGemm(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch)
+__aicore__ inline void groupedGemm(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch, GM_ADDR counts)
 {
-    if (batch <= 10) project<K, N, 16>(x, sx, w, sw, y, batch);
-    else if (batch == 60) project<K, N, 64>(x, sx, w, sw, y, batch);
-    else if constexpr (N == 2 * I) project<K, N, PairRows>(x, sx, w, sw, y, batch);
-    else project<K, N, 256>(x, sx, w, sw, y, batch);
+    if (!Replica && batch <= 10) project<K, N, 16>(x, sx, w, sw, y, batch, counts);
+    else if (!Replica && batch == 60) project<K, N, 64>(x, sx, w, sw, y, batch, counts);
+    else if constexpr (N == 2 * I) project<K, N, PairRows>(x, sx, w, sw, y, batch, counts);
+    else project<K, N, 256>(x, sx, w, sw, y, batch, counts);
 }
 }  // namespace MegaMoeImpl::EP64

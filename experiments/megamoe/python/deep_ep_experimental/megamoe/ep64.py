@@ -25,7 +25,7 @@ def check_case(model, bs):
 class EP64MXFP4:
     """Collective SHMEM owner. All forwards are serialized on the creating stream."""
 
-    def __init__(self, group, projections, *, activation_clamp=None):
+    def __init__(self, group, projections, *, activation_clamp=None, redundant_experts=0):
         import torch
         from deep_ep._native import require_native
         from .api import _extension
@@ -33,6 +33,9 @@ class EP64MXFP4:
 
         if group.size() != WORLD:
             raise ValueError("EP64 requires four hosts with 16 ranks per host")
+        if redundant_experts not in (0, 1):
+            raise ValueError("EP64 supports zero or one replica per rank")
+        slots = LOCAL_EXPERTS + redundant_experts
         self.clamp = normalize_clamp(activation_clamp)
         extension = _extension()
         self.launch = extension._ep64_mxfp4_forward
@@ -41,19 +44,20 @@ class EP64MXFP4:
         self.projections = []
         shapes = ((2 * INTERMEDIATE, HIDDEN), (HIDDEN, INTERMEDIATE))
         for (records, meta), (n, k) in zip(projections, shapes, strict=True):
-            if (records.shape != (LOCAL_EXPERTS, n, k // 2)
-                    or meta.shape != (LOCAL_EXPERTS, n, k // 32)):
-                raise ValueError("Expected ten E2M1/UE8M0 experts per rank")
+            if (records.shape != (slots, n, k // 2)
+                    or meta.shape != (slots, n, k // 32)):
+                raise ValueError(f"Expected {slots} E2M1/UE8M0 expert slots per rank")
             self.projections.extend(torch.as_tensor(v).contiguous().npu() for v in (records, meta))
         self.stats = torch.empty(16, dtype=torch.int32, device="npu")
-        self.counts = self.stats[:LOCAL_EXPERTS]
-        self.runtime = _MegaRuntime(group, extension.ep64_workspace_bytes, backend="ep64")
+        self.counts = self.stats[:slots]
+        capacity = extension.ep64_replica_workspace_bytes if redundant_experts else extension.ep64_workspace_bytes
+        self.runtime = _MegaRuntime(group, capacity, backend="ep64")
         self.address = require_native("EP64").megamoe_workspace_address(self.runtime.native)
         # Every peer must finish zeroing its symmetric heap before the first PUT.
         self.runtime.barrier()
 
     def forward(self, x, x_scale, ids, weights):
-        """Dispatch pre-rotated H256 E2M1 codes and UE8M0 scales. Return BF16."""
+        """Dispatch H256 E2M1 codes and UE8M0 scales using rank-major physical slot IDs."""
         import torch
 
         self.runtime.ensure_alive()

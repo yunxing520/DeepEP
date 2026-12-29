@@ -11,6 +11,33 @@ import pytest
 from deep_ep_experimental.megamoe import golden
 from deep_ep_experimental.megamoe.benchmark import _global_routes, load_config
 from deep_ep_experimental.megamoe.ep64 import BATCHES
+from deep_ep_experimental.megamoe.ep64_routes import LOGICAL, P99_LIMITS, SLOTS, make_routes
+
+
+@pytest.mark.parametrize("bs", BATCHES)
+@pytest.mark.parametrize("routing", ["balanced", "p99"])
+def test_ep64_replica_routes(bs, routing):
+    routes, stats = make_routes(bs, routing, load_config("ep64")["seed"])
+    assert routes.shape == (64, bs, 8)
+    np.testing.assert_array_equal(LOGICAL[:, :10].ravel(), np.arange(640))
+    np.testing.assert_array_equal(LOGICAL[:, 10], np.roll(LOGICAL[:, 0], -1))
+    assert np.all(np.diff(np.sort(LOGICAL.ravel()[routes], axis=2), axis=2) > 0)
+    counts = np.bincount(routes.ravel(), minlength=64 * SLOTS).reshape(64, SLOTS)
+    assert counts[:, -1].sum() > 0
+    assert ((counts + 15) // 16 * 16).sum(axis=1).max() <= 8192
+    if routing == "balanced":
+        assert np.all(counts.sum(axis=1) == bs * 8)
+        assert np.ptp(counts) <= 1
+    else:
+        assert all(low <= stats[key] <= high for key, (low, high) in P99_LIMITS.items())
+        owners = routes // SLOTS
+        packets = np.zeros((64, 64 * bs), dtype=bool)
+        packets[owners.reshape(-1, 8), np.arange(64 * bs)[:, None]] = True
+        source = np.arange(64).repeat(bs)
+        dest = np.arange(64)[:, None]
+        assert stats["remote"] == (packets & (source != dest)).sum() / routes.size
+        received = packets & (source // 16 != dest // 16)
+        assert stats["cross_group"] == received.reshape(4, -1).sum(1).max() / routes.size
 
 
 @pytest.mark.parametrize("bs", BATCHES)

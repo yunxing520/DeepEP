@@ -2,7 +2,44 @@
 
 #include "kernel_operator.h"
 #include <c_api/asc_simd.h>
+#include <c_api/scalar_compute/scalar_load.h>
 #include "transport.hpp"
+
+namespace MegaMoeImpl::EP64 {
+// Visit the same compact M tiles on the producer and on the two consumers.
+// The cursor advances monotonically, including past slots with no hits.
+template<bool First, uint32_t TileRows>
+struct ProjectionCursor {
+    __gm__ uint32_t* counts;
+    uint32_t batch;
+    uint32_t expert = 0, firstJob = 0, firstRow = 0;
+
+    __aicore__ inline bool next(uint32_t job, ProjectionJob& block)
+    {
+        if constexpr (!Replica) {
+            if (job >= projectionJobs(First, batch)) return false;
+            block = projectionJob(First, batch, job);
+            return true;
+        }
+        constexpr uint32_t columns = First ? PairColumns : H / Rotation;
+        while (expert < Experts) {
+            const uint32_t rows = asc_load_dev(counts + expert);
+            const uint32_t jobs = (rows + TileRows - 1) / TileRows * columns;
+            if (job < firstJob + jobs) {
+                const uint32_t offset = (job - firstJob) / columns * TileRows;
+                const uint32_t left = rows - offset;
+                block = {expert, firstRow + offset, left < TileRows ? left : TileRows, job % columns * Rotation};
+                return true;
+            }
+            firstJob += jobs;
+            firstRow += (rows + 15) / 16 * 16;
+            ++expert;
+        }
+        return false;
+    }
+};
+}  // namespace MegaMoeImpl::EP64
+
 #ifdef __DAV_C310_CUBE__
 #include "projection.hpp"
 #elif defined(__DAV_C310_VEC__)
@@ -91,14 +128,22 @@ struct Router : Gateway {
         DataCopy(hist, gm<uint32_t>(base + Histogram), World * 16);
         fence<HardEvent::MTE2_S>();
         auto offsets = ub<uint32_t>(32768, 16);
-        if (worker == 0) {
+        auto rowBases = ub<uint32_t>(32832, 16);
+        if (Replica || worker == 0) {
+            uint32_t baseRow = 0;
             for (uint32_t i = Experts; i < 16; ++i) offsets.SetValue(i, 0);
             for (uint32_t e = 0; e < Experts; ++e) {
                 uint32_t total = 0;
                 for (uint32_t s = 0; s < World; ++s) total += hist.GetValue(s * 16 + e);
-                if (total != rowsFor(batch, e)) trap();
+                if constexpr (Replica) {
+                    rowBases.SetValue(e, baseRow);
+                    baseRow += (total + 15) / 16 * 16;
+                    if (baseRow > Rows) trap();
+                } else if (total != rowsFor(batch, e)) trap();
                 offsets.SetValue(e, total);
             }
+        }
+        if (worker == 0) {
             fence<HardEvent::S_MTE3>();
             DataCopy(gm<uint32_t>(counts), offsets, 16);
             fence<HardEvent::MTE3_S>();
@@ -108,7 +153,7 @@ struct Router : Gateway {
             const uint32_t end = source + Vectors < World ? begin[source / Vectors + 1] : used;
             if (begin[source / Vectors] == end) continue;
             for (uint32_t e = 0; e < Experts; ++e) {
-                uint32_t prefix = e * Pitch;
+                uint32_t prefix = Replica ? rowBases.GetValue(e) : e * Pitch;
                 for (uint32_t s = 0; s < source; ++s) prefix += hist.GetValue(s * 16 + e);
                 offsets.SetValue(e, prefix);
             }
@@ -116,7 +161,7 @@ struct Router : Gateway {
                 const uint32_t record = routes.GetValue(i);
                 const uint32_t e = (record >> RowShift) / Pitch;
                 const uint32_t row = offsets.GetValue(e) + (record >> RowShift) % Pitch;
-                if (row >= (e + 1) * Pitch) trap();
+                if (row >= Rows) trap();
                 routes.SetValue(i, (record & ((1U << RowShift) - 1)) | (row << RowShift));
                 const uint32_t t = token.GetValue(i);
                 fetch(route, Dispatch + row * CodeBytes, route.input + t * CodeBytes, CodeBytes);
@@ -172,7 +217,7 @@ struct Router : Gateway {
         return counts[host()];
     }
 
-    __aicore__ inline void activate(float clamp) const
+    __aicore__ inline void activate(float clamp, GM_ADDR counts) const
     {
         const uint32_t subBlock = worker % 2;
         const uint32_t empty = subBlock * SecondAiv | PairEmpty;
@@ -184,8 +229,9 @@ struct Router : Gateway {
         tile.outputRowStrideElements = Rotation;
         tile.fullVectorLoopCount = Rotation / 64;
         asc_sync_intra_arrive(PIPE_MTE3, empty);
-        for (uint32_t job = worker / 2 + subBlock * Cubes; job < projectionJobs(true, batch); job += Vectors) {
-            const auto block = projectionJob(true, batch, job);
+        ProjectionCursor<true, PairRows> cursor{reinterpret_cast<__gm__ uint32_t*>(counts), batch};
+        ProjectionJob block;
+        for (uint32_t job = worker / 2 + subBlock * Cubes; cursor.next(job, block); job += Vectors) {
             asc_sync_intra_wait(PIPE_MTE2, PairFull);
             fence<HardEvent::MTE2_V>();
             for (uint32_t start = 0; start < block.count; start += QuantRows) {
@@ -291,19 +337,26 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
     InitSocState();
     util_set_ffts_config(ffts);
 #ifdef __DAV_C310_VEC__
+    if constexpr (Replica) {
+        // A captured graph replays the same launch arguments. Advance the
+        // generation on device, before publish overwrites the previous value.
+        epoch = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(base + Sequence)) + 1;
+        if (!epoch) trap();
+        SyncAll<true>();
+    }
     Router router{{base, rank, batch, epoch, static_cast<uint32_t>(GetBlockIdx())}};
     router.publish(x, xScale, ids, weights);
     router.dispatch(counts);
 #endif
     rendezvous();
 #ifdef __DAV_C310_CUBE__
-    groupedGemm<H, 2 * I>(base + Dispatch, base + DispatchScale, w1, meta1, nullptr, batch);
+    groupedGemm<H, 2 * I>(base + Dispatch, base + DispatchScale, w1, meta1, nullptr, batch, counts);
 #elif defined(__DAV_C310_VEC__)
-    router.activate(clamp);
+    router.activate(clamp, counts);
 #endif
     rendezvous();
 #ifdef __DAV_C310_CUBE__
-    groupedGemm<I, H>(base + Hidden, base + HiddenScale, w2, meta2, base + Down, batch);
+    groupedGemm<I, H>(base + Hidden, base + HiddenScale, w2, meta2, base + Down, batch, counts);
 #elif defined(__DAV_C310_VEC__)
     const uint32_t packetCount = router.planReturns();
 #endif

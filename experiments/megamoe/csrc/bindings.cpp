@@ -18,8 +18,11 @@ void Ep64Forward(uint64_t address, uint64_t capacity, uint32_t epoch, float clam
                  const std::array<torch::Tensor, 10>& tensors)
 {
     using namespace deepep::megamoe;
-    TORCH_CHECK(address && address % 512 == 0 && capacity >= MegaMoeImpl::EP64::WorkspaceBytes && epoch != 0,
-                "EP64 requires a 512-byte aligned 208 MiB SHMEM workspace and a nonzero epoch");
+    const int64_t slots = tensors[4].size(0);
+    TORCH_CHECK(slots == 10 || slots == 11, "Expected 10 primary experts and optionally one replica");
+    const auto bytes = slots == 11 ? MegaMoeImpl::EP64::ReplicaWorkspaceBytes : MegaMoeImpl::EP64::WorkspaceBytes;
+    TORCH_CHECK(address && address % 512 == 0 && capacity >= bytes && epoch != 0,
+                "EP64 requires a 512-byte aligned SHMEM workspace of at least ", bytes, " bytes and a nonzero epoch");
     TORCH_CHECK(aclshmem_n_pes() == 64, "EP64 requires 64 SHMEM PEs");
     const auto stream = c10_npu::getCurrentNPUStream();
     std::array<void*, 10> pointers{};
@@ -38,10 +41,10 @@ void Ep64Forward(uint64_t address, uint64_t capacity, uint32_t epoch, float clam
     check(1, at::kByte, {batch, MegaMoeImpl::EP64::ScaleBytes});
     check(2, at::kInt, {batch, 8});
     check(3, at::kFloat, {batch, 8});
-    check(4, at::kByte, {10, 3072, 4096 / 2});
-    check(5, at::kByte, {10, 3072, 4096 / 32});
-    check(6, at::kByte, {10, 4096, 1536 / 2});
-    check(7, at::kByte, {10, 4096, 1536 / 32});
+    check(4, at::kByte, {slots, 3072, 4096 / 2});
+    check(5, at::kByte, {slots, 3072, 4096 / 32});
+    check(6, at::kByte, {slots, 4096, 1536 / 2});
+    check(7, at::kByte, {slots, 4096, 1536 / 32});
     check(8, at::kBFloat16, {batch, 4096});
     check(9, at::kInt, {16});
     if (epoch == 1) {
@@ -50,7 +53,7 @@ void Ep64Forward(uint64_t address, uint64_t capacity, uint32_t epoch, float clam
                     "EP64 MXFP4 requires 28 AIC / 56 AIV and 248 KiB UB");
     }
     launch_ep64_jit(stream.stream(), reinterpret_cast<void*>(address), pointers, aclshmem_my_pe(),
-                    batch, epoch, clamp, shmemx_get_ffts_config());
+                    batch, epoch, clamp, shmemx_get_ffts_config(), slots == 11);
 }
 }  // namespace
 
@@ -58,6 +61,7 @@ PYBIND11_MODULE(_C, module)
 {
     using deepep::megamoe::Plan;
     module.attr("ep64_workspace_bytes") = MegaMoeImpl::EP64::WorkspaceBytes;
+    module.attr("ep64_replica_workspace_bytes") = MegaMoeImpl::EP64::ReplicaWorkspaceBytes;
     module.def("_ep64_mxfp4_forward", &Ep64Forward);
     module.attr("api_protocol") = 19;
     module.attr("packtail_inbox_bytes") = deepep::megamoe_ep32::kPackTailInboxBytes;

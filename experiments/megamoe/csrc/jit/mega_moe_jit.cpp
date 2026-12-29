@@ -331,10 +331,11 @@ void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, co
 }
 
 void launch_ep64_jit(void* stream, void* base, const std::array<void*, 10>& tensors,
-                     uint32_t rank, uint32_t batch, uint32_t epoch, float clamp, uint64_t ffts)
+                     uint32_t rank, uint32_t batch, uint32_t epoch, float clamp, uint64_t ffts, bool replica)
 {
     EnsureMegaJit();
-    auto kernel = CompiledKernel("mega_moe_ep64_mxfp4", R"(
+    const std::string options = replica ? "#define DEEPEP_EP64_REPLICA 1\n" : "";
+    auto kernel = CompiledKernel("mega_moe_ep64_mxfp4", options + R"(
 #include <kernels/mega_moe_ep64/entry.hpp>
 extern "C" __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_ep64_mxfp4(
     GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids, GM_ADDR weights,

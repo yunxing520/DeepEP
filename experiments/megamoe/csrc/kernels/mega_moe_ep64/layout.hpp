@@ -5,9 +5,18 @@
 namespace MegaMoeImpl::EP64 {
 constexpr uint32_t Hosts = 4, Lanes = 16, World = Hosts * Lanes;
 constexpr uint32_t Cubes = 28, Vectors = Cubes * 2, Stripes = 8;
-constexpr uint32_t H = 4096, I = 1536, TopK = 8, Experts = 10;
+constexpr uint32_t H = 4096, I = 1536, TopK = 8;
+#ifdef DEEPEP_EP64_REPLICA
+constexpr bool Replica = true;
+#else
+constexpr bool Replica = false;
+#endif
+constexpr uint32_t Experts = Replica ? 11 : 10;
 constexpr uint32_t MaxBatch = 512, MaxSlots = MaxBatch * TopK;
-constexpr uint32_t Pitch = 416, Rows = Experts * Pitch;
+// Before compaction a slot can receive at most one hit per source token.
+// After compaction allow up to twice the mean rank load, including M16 padding.
+constexpr uint32_t Pitch = Replica ? MaxBatch : 416;
+constexpr uint32_t Rows = Replica ? 2 * MaxSlots : Experts * Pitch;
 constexpr uint32_t Line = 512, StripeGroup = Stripes * Line;
 constexpr uint32_t RouteBytes = TopK * (sizeof(uint32_t) + sizeof(float));
 constexpr uint32_t Rotation = 256, ScaleGroup = 32;
@@ -116,7 +125,8 @@ constexpr uint32_t Down = HiddenScale + Rows * I / 32;
 constexpr uint32_t Metadata = Down + Rows * H * 2;
 constexpr uint32_t MetadataStride = MaxBatch * RouteBytes;
 constexpr uint32_t FoldPlan = Metadata + World * MetadataStride;
-constexpr uint32_t WorkspaceBytes = 208U << 20;
+constexpr uint32_t ReplicaWorkspaceBytes = 272U << 20;
+constexpr uint32_t WorkspaceBytes = Replica ? ReplicaWorkspaceBytes : 208U << 20;
 static_assert(FoldPlan + MaxSlots * sizeof(uint32_t) <= WorkspaceBytes);
 static_assert(Hosts * Stripes <= Vectors && Lanes <= Vectors);
 static_assert(TokenBytes == 2240 && PacketBytes == 4160);
