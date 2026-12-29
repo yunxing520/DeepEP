@@ -89,6 +89,7 @@ struct Gateway {
         const uint32_t remote = worker / Stripes;
         if (remote >= Hosts || remote == host()) return;
         const uint32_t peer = remote * Lanes + lane(), stripe = worker % Stripes;
+        if (stripe >= activeStripes(batch)) return;
         if (Return && stripe * stripeTokens(batch) >= batch) return;
         const auto packet = transfer(Return, host(), remote, stripe, batch, packets);
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);

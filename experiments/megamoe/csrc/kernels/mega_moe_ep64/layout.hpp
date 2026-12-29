@@ -39,9 +39,20 @@ constexpr uint32_t rowsFor(uint32_t batch, uint32_t expert)
 #ifdef __NPU_DEVICE__
 __aicore__
 #endif
+constexpr uint32_t activeStripes(uint32_t batch)
+{
+    if (!Replica || batch > 60) return Stripes;
+    if (batch <= 4) return 1;
+    return batch <= 10 ? 2 : 4;
+}
+
+#ifdef __NPU_DEVICE__
+__aicore__
+#endif
 constexpr uint32_t stripeTokens(uint32_t batch)
 {
-    return (batch + Stripes - 1) / Stripes;
+    const auto stripes = activeStripes(batch);
+    return (batch + stripes - 1) / stripes;
 }
 
 // Each AIV has a private BF16 [128, gate256 + up256] slot. The high
@@ -160,7 +171,8 @@ __aicore__
 constexpr Transfer transfer(bool returning, uint32_t host, uint32_t remote, uint32_t stripe, uint32_t batch,
                             uint32_t packets)
 {
-    const uint32_t inputChunk = (batch * TokenBytes + StripeGroup - 1) / StripeGroup * Line;
+    const uint32_t group = activeStripes(batch) * Line;
+    const uint32_t inputChunk = (batch * TokenBytes + group - 1) / group * Line;
     const uint32_t offset = returning ? stripe * stripeTokens(batch) * TopK * PacketBytes : stripe * inputChunk;
     const uint32_t bytes = returning ? packets * PacketBytes : inputChunk;
     const uint32_t src = returning ? Returned + remote * PartialBytes : Inputs + host * InputBytes;
