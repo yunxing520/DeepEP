@@ -153,6 +153,37 @@ struct Gateway {
         SyncAll<true>();
     }
 
+    // Assign return slots once at the source, in the same first-hit order as
+    // planReturns. The record keeps the physical ID in the low 16 bits.
+    __aicore__ inline void publishRoutes(GM_ADDR ids, GM_ADDR meta) const
+    {
+        const uint32_t first = worker * stripeTokens(batch);
+        if (first >= batch) return;
+        const uint32_t length = stripeTokens(batch) < batch - first ? stripeTokens(batch) : batch - first;
+        auto records = ub<uint32_t>(32768, length * TopK);
+        DataCopy(records, gm<uint32_t>(ids + first * TopK * 4), length * TopK);
+        fence<HardEvent::MTE2_S>();
+        uint32_t filled[Hosts] = {};
+        auto slots = ub<uint32_t>(40960, World);
+        for (uint32_t t = 0; t < length; ++t) {
+            uint64_t seen = 0;
+            for (uint32_t k = 0; k < TopK; ++k) {
+                const auto j = t * TopK + k;
+                const auto id = records.GetValue(j);
+                if (id >= World * Experts) trap();
+                const auto owner = id / Experts;
+                const uint64_t bit = 1ULL << owner;
+                if (!(seen & bit)) {
+                    seen |= bit;
+                    slots.SetValue(owner, first * TopK + filled[owner / Lanes]++);
+                }
+                records.SetValue(j, id | (slots.GetValue(owner) << 16));
+            }
+        }
+        fence<HardEvent::S_MTE3>();
+        DataCopy(gm<uint32_t>(meta + first * TopK * 4), records, length * TopK);
+    }
+
     __aicore__ inline void publish(GM_ADDR x, GM_ADDR xScale, GM_ADDR ids, GM_ADDR weights) const
     {
         auto* packet = base + Inputs + host() * InputBytes;
@@ -180,7 +211,7 @@ struct Gateway {
         } else if (worker < metadataWorker) {
             const auto part = inputSlice(batch * ScaleBytes, worker - CodeWorkers, ScaleWorkers);
             copy(scales + part.offset, xScale + part.offset, part.bytes);
-        } else if (worker == metadataWorker) {
+        } else if (worker == metadataWorker && !Replica) {
             copy(meta, ids, batch * TopK * sizeof(uint32_t));
         } else if (worker == metadataWorker + 1) {
             copy(meta + batch * TopK * sizeof(uint32_t), weights, batch * TopK * sizeof(float));
@@ -190,6 +221,7 @@ struct Gateway {
             fence<HardEvent::S_MTE3>();
             DataCopy(gm<uint32_t>(base + Sequence), seq, 8);
         }
+        if (Replica && worker < activeStripes(batch)) publishRoutes(ids, meta);
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
         trace.mark(1);

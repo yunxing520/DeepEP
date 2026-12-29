@@ -55,8 +55,66 @@ static_assert(WeightsUB + MaxSlots * 4 <= 248 * 1024);
 constexpr uint32_t SlotBits = 12, SourceBits = 6, RowShift = SlotBits + SourceBits;
 static_assert(MaxSlots == 1U << SlotBits && World == 1U << SourceBits && Rows < 1U << (32 - RowShift));
 
+// Compact matching positions in token order. Only local hits need scalar
+// histogram updates and insertion into the expert-ordered fold list.
+__simd_vf__ inline void compactRoutes(__ubuf__ uint32_t* ids, __ubuf__ int32_t* hits,
+                                     __ubuf__ int32_t* size, uint32_t items, uint32_t first)
+{
+    using namespace AscendC::Reg;
+    auto full = CreateMask<int32_t, MaskPattern::ALL>();
+    RegTensor<int32_t> total, one, index, selected;
+    RegTensor<uint32_t> low, values;
+    Duplicate(total, 0, full);
+    Duplicate(one, 1, full);
+    Duplicate(low, 65535U);
+    ClearSpr<SpecialPurposeReg::AR>();
+    UnalignRegForStore stream;
+    for (uint32_t i = 0; i < items; i += 64) {
+        uint32_t left = items - i;
+        auto active = UpdateMask<uint32_t>(left);
+        LoadAlign(values, ids + i);
+        And(values, values, low, active);
+        Adds(values, values, 0U - first, active);
+        MaskReg match;
+        Compares<uint32_t, AscendC::CMPMODE::LT>(match, values, Experts, active);
+        Arange(index, static_cast<int32_t>(i));
+        GatherMask<int32_t, AscendC::Reg::GatherMaskMode::STORE_REG>(selected, index, match);
+        StoreUnAlign(hits, selected, stream);
+        Add<int32_t, MaskMergeMode::MERGING>(total, total, one, match);
+    }
+    StoreUnAlignPost(hits, stream);
+    RegTensor<int32_t> sum;
+    Reduce<ReduceType::SUM>(sum, total, full);
+    UnalignRegForStore tail;
+    StoreUnAlign<int32_t, PostLiteral::POST_MODE_UPDATE>(size, sum, tail, 1U);
+    StoreUnAlignPost(size, tail, 0);
+}
+
 struct Router : Gateway {
     uint32_t used = 0;
+
+    __aicore__ inline void append(uint32_t source, uint32_t j, uint32_t id, uint32_t slot, uint32_t first,
+                                  LocalTensor<uint32_t> routes, LocalTensor<float> coeff, LocalTensor<uint32_t> token,
+                                  LocalTensor<uint32_t> hist, LocalTensor<float> weights)
+    {
+        const uint32_t t = j / TopK;
+        const uint32_t e = id % Experts;
+        const uint32_t row = e * Pitch + hist.GetValue(e);
+        if (row >= (e + 1) * Pitch || used >= MaxSlots) trap();
+        hist.SetValue(e, hist.GetValue(e) + 1);
+        // Keep equal-token hits contiguous in local expert order, just
+        // like the FP32 index_add loop in ep_combine_fold_golden.
+        uint32_t pos = used++;
+        while (pos > first && (routes.GetValue(pos - 1) >> RowShift) > row) {
+            routes.SetValue(pos, routes.GetValue(pos - 1));
+            coeff.SetValue(pos, coeff.GetValue(pos - 1));
+            token.SetValue(pos, t);
+            --pos;
+        }
+        routes.SetValue(pos, (row << RowShift) | (source << SlotBits) | slot);
+        coeff.SetValue(pos, weights.GetValue(j));
+        token.SetValue(pos, t);
+    }
 
     // Scan each source once. Keep only local hits while the per-source
     // histogram supplies the exclusive prefix for the row GETs.
@@ -83,40 +141,48 @@ struct Router : Gateway {
             fence<HardEvent::MTE2_S>();
             begin[source / Vectors] = used;
             for (uint32_t i = 0; i < 16; ++i) hist.SetValue(i, 0);
-            // Each stripe is compacted separately in token / first-slot order.
-            uint32_t next = 0;
-            for (uint32_t t = 0; t < batch; ++t) {
-                if (t % stripeTokens(batch) == 0) next = t * TopK;
-                uint32_t seen = 0, first = used, slot = 0;
-                for (uint32_t k = 0; k < TopK; ++k) {
-                    const uint32_t j = t * TopK + k;
-                    const uint32_t id = ids.GetValue(j);
-                    if (id >= World * Experts) trap();
-                    const uint32_t owner = id / Experts;
-                    if (owner / Lanes != host()) continue;
-                    const uint32_t bit = 1U << (owner % Lanes);
-                    if (!(seen & bit)) {
-                        seen |= bit;
-                        if (owner == rank) slot = next;
-                        ++next;
+            if constexpr (Replica) {
+                auto hits = ub<int32_t>(96 * 1024, MaxSlots);
+                auto size = ub<int32_t>(120 * 1024, 8);
+                fence<HardEvent::MTE2_V>();
+                fence<HardEvent::S_V>();
+                asc_vf_call<compactRoutes>(reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),
+                                           reinterpret_cast<__ubuf__ int32_t*>(hits.GetPhyAddr()),
+                                           reinterpret_cast<__ubuf__ int32_t*>(size.GetPhyAddr()), batch * TopK,
+                                           rank * Experts);
+                fence<HardEvent::V_S>();
+                uint32_t previous = MaxBatch, first = used;
+                const uint32_t n = size.GetValue(0);
+                for (uint32_t hit = 0; hit < n; ++hit) {
+                    const uint32_t j = hits.GetValue(hit);
+                    const uint32_t record = ids.GetValue(j);
+                    if (previous != j / TopK) {
+                        previous = j / TopK;
+                        first = used;
                     }
-                    if (owner != rank) continue;
-                    const uint32_t e = id % Experts;
-                    const uint32_t row = e * Pitch + hist.GetValue(e);
-                    if (row >= (e + 1) * Pitch || used >= MaxSlots) trap();
-                    hist.SetValue(e, hist.GetValue(e) + 1);
-                    // Keep equal-token hits contiguous in local expert order, just
-                    // like the FP32 index_add loop in ep_combine_fold_golden.
-                    uint32_t pos = used++;
-                    while (pos > first && (routes.GetValue(pos - 1) >> RowShift) > row) {
-                        routes.SetValue(pos, routes.GetValue(pos - 1));
-                        coeff.SetValue(pos, coeff.GetValue(pos - 1));
-                        token.SetValue(pos, t);
-                        --pos;
+                    append(source, j, record & 0xffffU, record >> 16, first, routes, coeff, token, hist, weights);
+                }
+            } else {
+                // Each stripe is compacted separately in token / first-slot order.
+                uint32_t next = 0;
+                for (uint32_t t = 0; t < batch; ++t) {
+                    if (t % stripeTokens(batch) == 0) next = t * TopK;
+                    uint32_t seen = 0, first = used, slot = 0;
+                    for (uint32_t k = 0; k < TopK; ++k) {
+                        const uint32_t j = t * TopK + k;
+                        const uint32_t id = ids.GetValue(j);
+                        if (id >= World * Experts) trap();
+                        const uint32_t owner = id / Experts;
+                        if (owner / Lanes != host()) continue;
+                        const uint32_t bit = 1U << (owner % Lanes);
+                        if (!(seen & bit)) {
+                            seen |= bit;
+                            if (owner == rank) slot = next;
+                            ++next;
+                        }
+                        if (owner != rank) continue;
+                        append(source, j, id, slot, first, routes, coeff, token, hist, weights);
                     }
-                    routes.SetValue(pos, (row << RowShift) | (source << SlotBits) | slot);
-                    coeff.SetValue(pos, weights.GetValue(j));
-                    token.SetValue(pos, t);
                 }
             }
             fence<HardEvent::S_MTE3>();
@@ -218,7 +284,7 @@ struct Router : Gateway {
             const uint32_t begin = t * TopK;
             uint32_t end = begin;
             for (uint32_t k = 0; k < TopK; ++k) {
-                const uint32_t owner = ids.GetValue(begin + k) / Experts;
+                const uint32_t owner = (ids.GetValue(begin + k) & 0xffffU) / Experts;
                 const uint64_t bit = 1ULL << owner;
                 if (seen & bit) continue;
                 seen |= bit;
