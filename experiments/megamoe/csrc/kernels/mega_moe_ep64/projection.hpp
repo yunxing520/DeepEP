@@ -64,11 +64,13 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
     using Policy = Catlass::Gemm::MmadMx<Arch, true, 8>;
     using L1 = tla::Shape<tla::Int<M>, tla::Int<256>, tla::Int<512>>;
     using L0 = tla::Shape<tla::Int<M>, tla::Int<256>, tla::Int<256>>;
-    auto layoutA = tla::MakeLayout<F4, Row>(Rows, K);
-    auto layoutB = tla::MakeLayout<F4, Col>(K, N);
-    auto scaleA = tla::MakeMxScaleLayout<Scale, Row, false>(Rows, K / 32);
-    auto scaleB = tla::MakeMxScaleLayout<Scale, Col, true>(K / 32, N);
     constexpr bool first = N == 2 * I;
+    constexpr uint32_t rowStride = Replica && first ? PayloadBytes * 2 : K;
+    constexpr uint32_t scaleStride = Replica && first ? PayloadBytes : K / 32;
+    auto layoutA = tla::MakeLayout<F4, Row>(Rows, rowStride);
+    auto layoutB = tla::MakeLayout<F4, Col>(K, N);
+    auto scaleA = tla::MakeMxScaleLayout<Scale, Row, false>(Rows, scaleStride);
+    auto scaleB = tla::MakeMxScaleLayout<Scale, Col, true>(K / 32, N);
     static_assert(!first || M <= PairRows);
     using BaseCopy = Catlass::Gemm::Tile::PackedMxTileCopyTla<
         Arch, F4, Row, F4, Col, Scale, decltype(scaleA), Scale, decltype(scaleB), bfloat16_t, Row, void>;

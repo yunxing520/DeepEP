@@ -177,9 +177,13 @@ struct Router : Gateway {
                 }
                 prevToken = t;
                 prevRow = row;
-                fetch(route, Dispatch + row * CodeBytes, route.input + t * CodeBytes, CodeBytes);
-                fetch(route, DispatchScale + row * ScaleBytes, route.input + batch * CodeBytes + t * ScaleBytes,
-                      ScaleBytes);
+                if constexpr (Replica) {
+                    fetch(route, Dispatch + row * PayloadBytes, route.input + t * PayloadBytes, PayloadBytes);
+                } else {
+                    fetch(route, Dispatch + row * CodeBytes, route.input + t * CodeBytes, CodeBytes);
+                    fetch(route, DispatchScale + row * ScaleBytes, route.input + batch * CodeBytes + t * ScaleBytes,
+                          ScaleBytes);
+                }
             }
         }
         // All remote GETs must complete before the mixed-core GMM1 barrier.
@@ -189,8 +193,7 @@ struct Router : Gateway {
         for (uint32_t i = 0; i < copies; ++i) {
             const uint32_t pair = duplicates.GetValue(i);
             const uint32_t dst = pair >> 16, src = pair & 65535;
-            copy(base + Dispatch + dst * CodeBytes, base + Dispatch + src * CodeBytes, CodeBytes);
-            copy(base + DispatchScale + dst * ScaleBytes, base + DispatchScale + src * ScaleBytes, ScaleBytes);
+            copy(base + Dispatch + dst * PayloadBytes, base + Dispatch + src * PayloadBytes, PayloadBytes);
         }
         trace.mark(7);
         trace.counter(18, used);
@@ -396,7 +399,8 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
     rendezvous();
     trace.mark(8);
 #ifdef __DAV_C310_CUBE__
-    groupedGemm<H, 2 * I>(base + Dispatch, base + DispatchScale, w1, meta1, nullptr, batch, counts);
+    constexpr auto scales = Replica ? Dispatch + CodeBytes : DispatchScale;
+    groupedGemm<H, 2 * I>(base + Dispatch, base + scales, w1, meta1, nullptr, batch, counts);
 #elif defined(__DAV_C310_VEC__)
     router.activate(clamp, counts);
 #endif

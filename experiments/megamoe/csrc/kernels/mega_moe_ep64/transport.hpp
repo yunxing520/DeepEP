@@ -159,7 +159,22 @@ struct Gateway {
         auto* scales = packet + batch * CodeBytes;
         auto* meta = scales + batch * ScaleBytes;
         constexpr uint32_t metadataWorker = CodeWorkers + ScaleWorkers;
-        if (worker < CodeWorkers) {
+        if (Replica && worker < metadataWorker) {
+            // Pack one token's codes and exponents into a single GET. The
+            // columns remain K-contiguous for the two CATLASS input layouts.
+            const uint32_t first = batch * worker / metadataWorker;
+            const uint32_t rows = batch * (worker + 1) / metadataWorker - first;
+            if (rows) {
+                auto tmp = ub<uint8_t>(0, rows * PayloadBytes);
+                DataCopy(tmp, gm<uint8_t>(x + first * CodeBytes),
+                         DataCopyParams{static_cast<uint16_t>(rows), CodeBytes / 32, 0, ScaleBytes / 32});
+                DataCopy(tmp[CodeBytes], gm<uint8_t>(xScale + first * ScaleBytes),
+                         DataCopyParams{static_cast<uint16_t>(rows), ScaleBytes / 32, 0, CodeBytes / 32});
+                fence<HardEvent::MTE2_MTE3>();
+                DataCopy(gm<uint8_t>(packet + first * PayloadBytes), tmp, rows * PayloadBytes);
+                fence<HardEvent::MTE3_MTE2>();
+            }
+        } else if (worker < CodeWorkers) {
             const auto part = inputSlice(batch * CodeBytes, worker, CodeWorkers);
             copy(packet + part.offset, x + part.offset, part.bytes);
         } else if (worker < metadataWorker) {
