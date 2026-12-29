@@ -334,14 +334,14 @@ void launch_ep64_jit(void* stream, void* base, const std::array<void*, 10>& tens
                      uint32_t rank, uint32_t batch, uint32_t epoch, float clamp, uint64_t ffts)
 {
     EnsureMegaJit();
-    auto kernel = CompiledKernel("mega_moe_ep64_packtail", R"(
+    auto kernel = CompiledKernel("mega_moe_ep64_mxfp4", R"(
 #include <kernels/mega_moe_ep64/entry.hpp>
-extern "C" __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_ep64_packtail(
-    GM_ADDR base, GM_ADDR x, GM_ADDR scales, GM_ADDR ids, GM_ADDR weights,
+extern "C" __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_ep64_mxfp4(
+    GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids, GM_ADDR weights,
     GM_ADDR w1, GM_ADDR meta1, GM_ADDR w2, GM_ADDR meta2, GM_ADDR output, GM_ADDR counts,
     uint32_t rank, uint32_t batch, uint32_t epoch, float clamp, uint64_t ffts)
 {
-    MegaMoeImpl::EP64::run(base, x, scales, ids, weights, w1, meta1, w2, meta2, output,
+    MegaMoeImpl::EP64::run(base, x, xScale, ids, weights, w1, meta1, w2, meta2, output,
                            counts, rank, batch, epoch, clamp, ffts);
 }
 )", false, true);

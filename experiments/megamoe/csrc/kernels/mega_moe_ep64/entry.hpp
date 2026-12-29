@@ -3,81 +3,84 @@
 #include "kernel_operator.h"
 #include <c_api/asc_simd.h>
 #include "transport.hpp"
-#include "kernels/mega_moe/catlass_gmm/liquid_packtail.hpp"
-#ifdef __DAV_C310_VEC__
-#define DEEPEP_EP32_TOKEN_INT8 1
-#include "kernels/mega_moe/epilogue/activation/swiglu_activation.hpp"
-#include "kernels/mega_moe/catlass_gmm/liquid_gemm.hpp"
+#ifdef __DAV_C310_CUBE__
+#include "projection.hpp"
+#elif defined(__DAV_C310_VEC__)
+#include "quant.hpp"
 #endif
 
 namespace MegaMoeImpl::EP64 {
 using namespace AscendC;
-
-// ref-balanced assigns consecutive occurrences to experts in round-robin
-// order. A 358..410 row expert needs two issues of the existing M<=256 tile.
-__aicore__ inline uint32_t rowsFor(uint32_t batch, uint32_t expert)
-{
-    return (batch * TopK + Experts - 1 - expert) / Experts;
-}
-
-template<uint32_t N, uint32_t K>
-__aicore__ inline void project(GM_ADDR x, GM_ADDR w, GM_ADDR meta, GM_ADDR y, uint32_t batch)
-{
 #ifdef __DAV_C310_VEC__
-    if (GetSubBlockIdx() != 0) return;
-#endif
-    Liquid::Packed::Pipeline pipeline;
-    pipeline.Begin();
-    const uint32_t core = GetBlockIdx() / GetTaskRation();
-    for (uint32_t tile = core; tile < Experts * 2 * (N / 256); tile += Cubes) {
-        const uint32_t group = tile / (N / 256), expert = group / 2;
-        const uint32_t col = tile % (N / 256) * 256, start = (group % 2) * (Pitch / 2);
-        const uint32_t count = start ? rowsFor(batch, expert) - start : Pitch / 2;
-        auto* params = meta + expert * N * (K / 32);
-        pipeline.Produce(w + expert * N * (K / 128 * 68), params, N, K, col, 256);
-        pipeline.Compute(x, params, y, N, K, expert * Pitch + start, col, col, count, 256);
-    }
-    pipeline.End();
-}
-
-#ifdef __DAV_C310_VEC__
-// PackTail's four decoder banks end at byte 200704. Preserve each worker's
-// inverse route and token scale in the upper UB across both projections.
-constexpr uint32_t RoutesUB = 200 * 1024, ScalesUB = RoutesUB + MaxSlots * 4;
-static_assert(ScalesUB + MaxSlots * 4 <= 248 * 1024);
+constexpr uint32_t RoutesUB = 200 * 1024, WeightsUB = RoutesUB + MaxSlots * 4;
+static_assert(PairUB + PairRows * PairStride * sizeof(bfloat16_t) <= RoutesUB);
+static_assert(WeightsUB + MaxSlots * 4 <= 248 * 1024);
 constexpr uint32_t SlotBits = 12, SourceBits = 6, RowShift = SlotBits + SourceBits;
 static_assert(MaxSlots == 1U << SlotBits && World == 1U << SourceBits && Rows < 1U << (32 - RowShift));
 
 struct Router : Gateway {
     uint32_t used = 0;
 
-    // Each source has exactly one worker on this expert rank. Its histogram
-    // supplies the exclusive per-expert prefix for the second pass.
+    // Scan each source once. Keep only local hits while the per-source
+    // histogram supplies the exclusive prefix for the row GETs.
     __aicore__ inline void dispatch(GM_ADDR counts)
     {
         auto ids = ub<uint32_t>(8192, MaxSlots);
-        auto scale = ub<float>(24576, MaxBatch);
+        auto weights = ub<float>(40960, MaxSlots);
         auto hist = ub<uint32_t>(28672, World * 16);
         auto routes = ub<uint32_t>(RoutesUB, MaxSlots);
-        auto scales = ub<float>(ScalesUB, MaxSlots);
-        // Stage only scales and IDs once per source. TopK weights are consumed
-        // by the gateway from its own input packet during reduction.
+        auto coeff = ub<float>(WeightsUB, MaxSlots);
+        auto token = ub<uint32_t>(65536, MaxSlots);
+        uint32_t begin[(World + Vectors - 1) / Vectors] = {};
+        // Stage the IDs and FP32 weights once. Each expert rank performs its own pre-reduction.
         for (uint32_t source = worker; source < World; source += Vectors) {
             const auto route = localRoute(rank, source);
-            fetch(route, route.metadata, route.input + batch * H, batch * RouteBytes);
+            fetch(route, route.metadata, route.input + batch * (TokenBytes - RouteBytes), batch * RouteBytes);
         }
         for (uint32_t source = worker; source < World; source += Vectors) {
             const auto route = localRoute(rank, source);
             drain(route);
             fence<HardEvent::S_MTE2>();
-            DataCopy(ids, gm<uint32_t>(base + route.metadata + batch * 4), batch * TopK);
+            DataCopy(ids, gm<uint32_t>(base + route.metadata), batch * TopK);
+            DataCopy(weights, gm<float>(base + route.metadata + batch * TopK * 4), batch * TopK);
             fence<HardEvent::MTE2_S>();
+            begin[source / Vectors] = used;
             for (uint32_t i = 0; i < 16; ++i) hist.SetValue(i, 0);
-            for (uint32_t j = 0; j < batch * TopK; ++j) {
-                const uint32_t id = ids.GetValue(j);
-                if (id >= World * Experts) trap();
-                const uint32_t e = id - rank * Experts;
-                if (e < Experts) hist.SetValue(e, hist.GetValue(e) + 1);
+            // Each stripe is compacted separately in token / first-slot order.
+            uint32_t next = 0;
+            for (uint32_t t = 0; t < batch; ++t) {
+                if (t % stripeTokens(batch) == 0) next = t * TopK;
+                uint32_t seen = 0, first = used, slot = 0;
+                for (uint32_t k = 0; k < TopK; ++k) {
+                    const uint32_t j = t * TopK + k;
+                    const uint32_t id = ids.GetValue(j);
+                    if (id >= World * Experts) trap();
+                    const uint32_t owner = id / Experts;
+                    if (owner / Lanes != host()) continue;
+                    const uint32_t bit = 1U << (owner % Lanes);
+                    if (!(seen & bit)) {
+                        seen |= bit;
+                        if (owner == rank) slot = next;
+                        ++next;
+                    }
+                    if (owner != rank) continue;
+                    const uint32_t e = id % Experts;
+                    const uint32_t row = e * Pitch + hist.GetValue(e);
+                    if (row >= (e + 1) * Pitch || used >= MaxSlots) trap();
+                    hist.SetValue(e, hist.GetValue(e) + 1);
+                    // Keep equal-token hits contiguous in local expert order, just
+                    // like the FP32 index_add loop in ep_combine_fold_golden.
+                    uint32_t pos = used++;
+                    while (pos > first && (routes.GetValue(pos - 1) >> RowShift) > row) {
+                        routes.SetValue(pos, routes.GetValue(pos - 1));
+                        coeff.SetValue(pos, coeff.GetValue(pos - 1));
+                        token.SetValue(pos, t);
+                        --pos;
+                    }
+                    routes.SetValue(pos, (row << RowShift) | (source << SlotBits) | slot);
+                    coeff.SetValue(pos, weights.GetValue(j));
+                    token.SetValue(pos, t);
+                }
             }
             fence<HardEvent::S_MTE3>();
             DataCopy(gm<uint32_t>(base + Histogram + source * 64), hist, 16);
@@ -89,6 +92,7 @@ struct Router : Gateway {
         fence<HardEvent::MTE2_S>();
         auto offsets = ub<uint32_t>(32768, 16);
         if (worker == 0) {
+            for (uint32_t i = Experts; i < 16; ++i) offsets.SetValue(i, 0);
             for (uint32_t e = 0; e < Experts; ++e) {
                 uint32_t total = 0;
                 for (uint32_t s = 0; s < World; ++s) total += hist.GetValue(s * 16 + e);
@@ -101,24 +105,23 @@ struct Router : Gateway {
         }
         for (uint32_t source = worker; source < World; source += Vectors) {
             const auto route = localRoute(rank, source);
-            fence<HardEvent::S_MTE2>();
-            DataCopy(ids, gm<uint32_t>(base + route.metadata + batch * 4), batch * TopK);
-            DataCopy(scale, gm<float>(base + route.metadata), batch);
-            fence<HardEvent::MTE2_S>();
+            const uint32_t end = source + Vectors < World ? begin[source / Vectors + 1] : used;
+            if (begin[source / Vectors] == end) continue;
             for (uint32_t e = 0; e < Experts; ++e) {
                 uint32_t prefix = e * Pitch;
                 for (uint32_t s = 0; s < source; ++s) prefix += hist.GetValue(s * 16 + e);
                 offsets.SetValue(e, prefix);
             }
-            for (uint32_t j = 0; j < batch * TopK; ++j) {
-                const uint32_t e = ids.GetValue(j) - rank * Experts;
-                if (e >= Experts) continue;
-                const uint32_t row = offsets.GetValue(e);
-                if (row >= (e + 1) * Pitch || used >= MaxSlots) trap();
-                offsets.SetValue(e, row + 1);
-                routes.SetValue(used, (row << RowShift) | (source << SlotBits) | j);
-                scales.SetValue(used++, scale.GetValue(j / TopK));
-                fetch(route, Dispatch + row * H, route.input + j / TopK * H, H);
+            for (uint32_t i = begin[source / Vectors]; i < end; ++i) {
+                const uint32_t record = routes.GetValue(i);
+                const uint32_t e = (record >> RowShift) / Pitch;
+                const uint32_t row = offsets.GetValue(e) + (record >> RowShift) % Pitch;
+                if (row >= (e + 1) * Pitch) trap();
+                routes.SetValue(i, (record & ((1U << RowShift) - 1)) | (row << RowShift));
+                const uint32_t t = token.GetValue(i);
+                fetch(route, Dispatch + row * CodeBytes, route.input + t * CodeBytes, CodeBytes);
+                fetch(route, DispatchScale + row * ScaleBytes, route.input + batch * CodeBytes + t * ScaleBytes,
+                      ScaleBytes);
             }
         }
         // All remote GETs must complete before the mixed-core GMM1 barrier.
@@ -126,91 +129,143 @@ struct Router : Gateway {
             drain(localRoute(rank, source));
     }
 
+    // Overlap the return schedule with GMM2. The gateway counts outbound
+    // packets while the original source builds a rank-sorted gather list.
+    __aicore__ inline uint32_t planReturns() const
+    {
+        const uint32_t remote = worker / Stripes, stripe = worker % Stripes;
+        const uint32_t start = stripe * stripeTokens(batch);
+        if (remote >= Hosts || start >= batch) return 0;
+        const uint32_t tokens = stripeTokens(batch) < batch - start ? stripeTokens(batch) : batch - start;
+        const uint32_t offset = Inputs + remote * InputBytes + batch * (TokenBytes - RouteBytes);
+        auto ids = ub<uint32_t>(0, MaxSlots);
+        auto order = ub<uint32_t>(16384, MaxSlots);
+        DataCopy(ids, gm<uint32_t>(base + offset + start * TopK * 4), tokens * TopK);
+        fence<HardEvent::MTE2_S>();
+        uint32_t counts[Hosts] = {};
+        for (uint32_t t = 0; t < tokens; ++t) {
+            uint64_t seen = 0;
+            const uint32_t begin = t * TopK;
+            uint32_t end = begin;
+            for (uint32_t k = 0; k < TopK; ++k) {
+                const uint32_t owner = ids.GetValue(begin + k) / Experts;
+                const uint64_t bit = 1ULL << owner;
+                if (seen & bit) continue;
+                seen |= bit;
+                const uint32_t slot = start * TopK + counts[owner / Lanes]++;
+                if (remote != host()) continue;
+                const uint32_t key = (owner << SlotBits) | slot;
+                uint32_t i = end++;
+                while (i > begin && order.GetValue(i - 1) > key) {
+                    order.SetValue(i, order.GetValue(i - 1));
+                    --i;
+                }
+                order.SetValue(i, key);
+            }
+            if (remote == host())
+                for (uint32_t i = end; i < begin + TopK; ++i) order.SetValue(i, InvalidSlot);
+        }
+        if (remote == host()) {
+            fence<HardEvent::S_MTE3>();
+            DataCopy(gm<uint32_t>(base + FoldPlan + start * TopK * 4), order, tokens * TopK);
+        }
+        return counts[host()];
+    }
+
     __aicore__ inline void activate(float clamp) const
     {
-        auto routes = ub<uint32_t>(RoutesUB, MaxSlots);
-        auto scales = ub<float>(ScalesUB, MaxSlots);
-        auto src = ub<bfloat16_t>(0, 2 * I);
-        auto sf = ub<float>(128 * 1024, 12 * 8);
-        auto quant = ub<int8_t>(16384, I);
+        const uint32_t subBlock = worker % 2;
+        const uint32_t empty = subBlock * SecondAiv | PairEmpty;
+        auto src = ub<bfloat16_t>(PairUB, PairRows * PairStride);
+        auto hidden = ub<bfloat16_t>(8192, QuantRows * Rotation);
         Activation::GatedActivationTileContext<bfloat16_t> tile{};
-        tile.gate = reinterpret_cast<__ubuf__ bfloat16_t*>(src.GetPhyAddr());
-        tile.up = tile.gate + 128;
-        tile.output = reinterpret_cast<__ubuf__ bfloat16_t*>(8192);
-        tile.inputRowStrideElements = 256;
-        tile.outputRowStrideElements = 128;
-        tile.rowLoopCount = I / 128;
-        tile.fullVectorLoopCount = 2;
-        for (uint32_t i = 0; i < used; ++i) {
-            const uint32_t row = routes.GetValue(i) >> RowShift;
-            DataCopy(src, gm<bfloat16_t>(base + First + row * 4 * I), 2 * I);
-            for (uint32_t t = 0; t < I / 128; ++t) sf.SetValue(t * 8, scales.GetValue(i));
-            fence<HardEvent::S_V>();
+        tile.output = reinterpret_cast<__ubuf__ bfloat16_t*>(hidden.GetPhyAddr());
+        tile.inputRowStrideElements = PairStride;
+        tile.outputRowStrideElements = Rotation;
+        tile.fullVectorLoopCount = Rotation / 64;
+        asc_sync_intra_arrive(PIPE_MTE3, empty);
+        for (uint32_t job = worker / 2 + subBlock * Cubes; job < projectionJobs(true, batch); job += Vectors) {
+            const auto block = projectionJob(true, batch, job);
+            asc_sync_intra_wait(PIPE_MTE2, PairFull);
             fence<HardEvent::MTE2_V>();
-            Activation::RunSwiGLU<bfloat16_t, false, false>(tile, {clamp});
-            PipeBarrier<PIPE_V>();
-            Liquid::Quant<0x4380>(tile.output, reinterpret_cast<__ubuf__ uint16_t*>(12288), nullptr,
-                                  reinterpret_cast<__ubuf__ int8_t*>(quant.GetPhyAddr()), I);
-            fence<HardEvent::V_MTE3>();
-            DataCopy(gm<int8_t>(base + Hidden + row * I), quant, I);
-            fence<HardEvent::MTE3_S>();
-            fence<HardEvent::MTE3_MTE2>();
+            for (uint32_t start = 0; start < block.count; start += QuantRows) {
+                const uint32_t left = block.count - start;
+                tile.rowLoopCount = left < QuantRows ? left : QuantRows;
+                tile.gate = reinterpret_cast<__ubuf__ bfloat16_t*>(src.GetPhyAddr()) + start * PairStride;
+                tile.up = tile.gate + Rotation;
+                Activation::RunSwiGLU<bfloat16_t, false, false>(tile, {clamp});
+                if (left <= QuantRows) {
+                    // Only the private hidden scratch is needed for the last FWHT.
+                    fence<HardEvent::V_MTE3>();
+                    asc_sync_intra_arrive(PIPE_MTE3, empty);
+                }
+                PipeBarrier<PIPE_V>();
+                const uint32_t offset = (block.row + start) * I + block.col;
+                rotateQuantH256(hidden, tile.rowLoopCount, base + Hidden + offset / 2,
+                                base + HiddenScale + offset / ScaleGroup);
+            }
         }
     }
 
-    __aicore__ inline void combine(GM_ADDR output) const
+    __aicore__ inline void combine(GM_ADDR output, uint32_t packetCount) const
     {
         auto routes = ub<uint32_t>(RoutesUB, MaxSlots);
-        for (uint32_t i = 0; i < used; ++i) {
-            const uint32_t item = routes.GetValue(i), source = (item >> SlotBits) % World;
-            const uint32_t slot = source / Lanes * MaxSlots + item % MaxSlots;
-            returnRow(localRoute(rank, source), Returned + slot * H * 2, Down + (item >> RowShift) * H * 2);
-        }
-        finishReturns();
-        auto sum = ub<float>(0, H);
-        auto tmp = ub<float>(16384, H);
-        auto value = ub<bfloat16_t>(32768, H);
-        auto ids = ub<uint32_t>(40960, TopK);
-        auto weights = ub<float>(41024, TopK);
-        for (uint32_t t = worker; t < Hosts * batch; t += Vectors) {
-            const uint32_t src = t / batch, token = t % batch;
-            auto* id = base + Inputs + src * InputBytes + batch * (H + 4) + token * TopK * 4;
-            fence<HardEvent::S_MTE2>();
-            DataCopy(ids, gm<uint32_t>(id), TopK);
-            DataCopy(weights, gm<float>(id + batch * TopK * 4), TopK);
+        auto coeff = ub<float>(WeightsUB, MaxSlots);
+        auto sum = ub<float>(8192, H);
+        auto tmp = ub<float>(24576, H);
+        auto value = ub<bfloat16_t>(40960, H);
+        auto packet = ub<uint8_t>(49152, PacketBytes);
+        auto* payload = reinterpret_cast<__ubuf__ int8_t*>(packet.GetPhyAddr());
+        auto* acc = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
+        uint32_t i = 0;
+        while (i < used) {
+            const uint32_t row = routes.GetValue(i) >> RowShift;
+            const uint32_t key = routes.GetValue(i) & ((1U << RowShift) - 1);
+            const uint32_t source = key >> SlotBits;
+            const uint32_t slot = source / Lanes * MaxSlots + key % MaxSlots;
             Duplicate(sum, 0.0f, H);
-            fence<HardEvent::MTE2_S>();
             PipeBarrier<PIPE_V>();
-            for (uint32_t j = 0; j < TopK; ++j) {
-                if (ids.GetValue(j) / (Lanes * Experts) != host()) continue;
-                const uint32_t slot = src * MaxSlots + token * TopK + j;
-                DataCopy(value, gm<bfloat16_t>(base + Returned + slot * H * 2), H);
+            do {
+                DataCopy(value, gm<bfloat16_t>(base + Down + (routes.GetValue(i) >> RowShift) * H * 2), H);
                 fence<HardEvent::MTE2_V>();
                 Cast(tmp, value, RoundMode::CAST_NONE, H);
                 PipeBarrier<PIPE_V>();
-                Muls(tmp, tmp, weights.GetValue(j), H);
+                Muls(tmp, tmp, coeff.GetValue(i), H);
                 PipeBarrier<PIPE_V>();
                 Add(sum, sum, tmp, H);
                 fence<HardEvent::V_MTE2>();
                 PipeBarrier<PIPE_V>();
-            }
+                ++i;
+            } while (i < used && (routes.GetValue(i) & ((1U << RowShift) - 1)) == key);
+            asc_vf_call<encode>(acc, payload);
             fence<HardEvent::V_MTE3>();
-            DataCopy(gm<float>(base + Partials + src * PartialBytes + token * H * 4), sum, H);
+            const uint32_t send = Send + row * PacketBytes;
+            DataCopy(gm<uint8_t>(base + send), packet, PacketBytes);
+            fence<HardEvent::MTE3_S>();
+            fence<HardEvent::MTE3_MTE2>();
             fence<HardEvent::MTE3_V>();
+            returnRow(localRoute(rank, source), Returned + slot * PacketBytes, send);
         }
+        finishReturns();
+        exchange<true>(packetCount);
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
-        exchange<true>();
-        PipeBarrier<PIPE_ALL>();
-        SyncAll<true>();
+        auto order = ub<uint32_t>(0, TopK);
         for (uint32_t t = worker; t < batch; t += Vectors) {
+            fence<HardEvent::S_MTE2>();
+            DataCopy(order, gm<uint32_t>(base + FoldPlan + t * TopK * 4), TopK);
+            fence<HardEvent::MTE2_S>();
             Duplicate(sum, 0.0f, H);
             PipeBarrier<PIPE_V>();
-            for (uint32_t src = 0; src < Hosts; ++src) {
-                const uint32_t offset = (src == host() ? Partials : Inbox) + src * PartialBytes;
-                DataCopy(tmp, gm<float>(base + offset + t * H * 4), H);
+            for (uint32_t j = 0; j < TopK; ++j) {
+                const uint32_t key = order.GetValue(j);
+                if (key == InvalidSlot) break;
+                const uint32_t ownerHost = (key >> SlotBits) / Lanes;
+                const uint32_t slot = ownerHost * MaxSlots + key % MaxSlots;
+                const uint32_t start = ownerHost == host() ? Returned : Inbox;
+                DataCopy(packet, gm<uint8_t>(base + start + slot * PacketBytes), PacketBytes);
                 fence<HardEvent::MTE2_V>();
-                Add(sum, sum, tmp, H);
+                asc_vf_call<decodeAdd>(payload, acc);
                 fence<HardEvent::V_MTE2>();
                 PipeBarrier<PIPE_V>();
             }
@@ -229,7 +284,7 @@ __aicore__ inline void rendezvous()
     SyncAll<false>();
 }
 
-__aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR scales, GM_ADDR ids, GM_ADDR weights,
+__aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids, GM_ADDR weights,
                            GM_ADDR w1, GM_ADDR meta1, GM_ADDR w2, GM_ADDR meta2, GM_ADDR output,
                            GM_ADDR counts, uint32_t rank, uint32_t batch, uint32_t epoch, float clamp, uint64_t ffts)
 {
@@ -237,20 +292,24 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR scales, GM_ADDR ids,
     util_set_ffts_config(ffts);
 #ifdef __DAV_C310_VEC__
     Router router{{base, rank, batch, epoch, static_cast<uint32_t>(GetBlockIdx())}};
-    router.publish(x, scales, ids, weights);
+    router.publish(x, xScale, ids, weights);
     router.dispatch(counts);
 #endif
     rendezvous();
-    project<2 * I, H>(base + Dispatch, w1, meta1, base + First, batch);
-    rendezvous();
-#ifdef __DAV_C310_VEC__
+#ifdef __DAV_C310_CUBE__
+    groupedGemm<H, 2 * I>(base + Dispatch, base + DispatchScale, w1, meta1, nullptr, batch);
+#elif defined(__DAV_C310_VEC__)
     router.activate(clamp);
 #endif
     rendezvous();
-    project<H, I>(base + Hidden, w2, meta2, base + Down, batch);
+#ifdef __DAV_C310_CUBE__
+    groupedGemm<I, H>(base + Hidden, base + HiddenScale, w2, meta2, base + Down, batch);
+#elif defined(__DAV_C310_VEC__)
+    const uint32_t packetCount = router.planReturns();
+#endif
     rendezvous();
 #ifdef __DAV_C310_VEC__
-    router.combine(output);
+    router.combine(output, packetCount);
 #endif
     PipeBarrier<PIPE_ALL>();
 }

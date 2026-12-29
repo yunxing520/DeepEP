@@ -11,17 +11,18 @@ LOCAL_EXPERTS = EXPERTS // WORLD
 TOPK = 8
 HIDDEN = 4096
 INTERMEDIATE = 1536
+BATCHES = (4, 10, 60, 448, 512)
 
 
 def check_case(model, bs):
     shape = (model["num_experts"], model["num_shared_experts"], model["num_topk"],
              model["hidden"], model["intermediate_hidden"])
-    if (shape != (EXPERTS, 0, TOPK, HIDDEN, INTERMEDIATE) or bs not in (448, 512)
+    if (shape != (EXPERTS, 0, TOPK, HIDDEN, INTERMEDIATE) or bs not in BATCHES
             or model.get("topk_weights_type", 0) != 0):
-        raise ValueError("EP64 PackTail requires E640 S0 TopK8 H4096 I1536 BS448/512 and post-GMM2 weights")
+        raise ValueError("EP64 MXFP4 requires E640 S0 TopK8 H4096 I1536 BS4/10/60/448/512 and post-GMM2 weights")
 
 
-class EP64PackTail:
+class EP64MXFP4:
     """Collective SHMEM owner. All forwards are serialized on the creating stream."""
 
     def __init__(self, group, projections, *, activation_clamp=None):
@@ -34,16 +35,16 @@ class EP64PackTail:
             raise ValueError("EP64 requires four hosts with 16 ranks per host")
         self.clamp = normalize_clamp(activation_clamp)
         extension = _extension()
-        self.launch = extension._ep64_forward
+        self.launch = extension._ep64_mxfp4_forward
         self.stream = torch.npu.current_stream()
         self.epoch = 0
         self.projections = []
         shapes = ((2 * INTERMEDIATE, HIDDEN), (HIDDEN, INTERMEDIATE))
         for (records, meta), (n, k) in zip(projections, shapes, strict=True):
-            if (records.shape != (LOCAL_EXPERTS, n, k // 128 * 68)
-                    or meta.shape != (LOCAL_EXPERTS, n, k // 64, 2)):
-                raise ValueError("Expected ten K128 PackTail experts per rank")
-            self.projections.extend(torch.from_numpy(v).contiguous().npu() for v in (records, meta))
+            if (records.shape != (LOCAL_EXPERTS, n, k // 2)
+                    or meta.shape != (LOCAL_EXPERTS, n, k // 32)):
+                raise ValueError("Expected ten E2M1/UE8M0 experts per rank")
+            self.projections.extend(torch.as_tensor(v).contiguous().npu() for v in (records, meta))
         self.stats = torch.empty(16, dtype=torch.int32, device="npu")
         self.counts = self.stats[:LOCAL_EXPERTS]
         self.runtime = _MegaRuntime(group, extension.ep64_workspace_bytes, backend="ep64")
@@ -51,8 +52,8 @@ class EP64PackTail:
         # Every peer must finish zeroing its symmetric heap before the first PUT.
         self.runtime.barrier()
 
-    def forward(self, codes, scales, ids, weights):
-        """INT8 codes, FP32 scales, INT32 expert IDs and FP32 weights in, BF16 out."""
+    def forward(self, x, x_scale, ids, weights):
+        """Dispatch pre-rotated H256 E2M1 codes and UE8M0 scales. Return BF16."""
         import torch
 
         self.runtime.ensure_alive()
@@ -60,11 +61,19 @@ class EP64PackTail:
             raise RuntimeError("EP64 requires eager execution on the creating stream")
         if self.epoch == 0xffffffff:
             raise RuntimeError("EP64 epochs exhausted, recreate the collective runtime")
-        if codes.ndim != 2 or codes.shape[0] not in (448, 512):
-            raise ValueError("EP64 requires BS448 or BS512")
-        output = torch.empty((len(codes), HIDDEN), dtype=torch.bfloat16, device=self.stats.device)
+        if x.ndim != 2 or x.shape[0] not in BATCHES:
+            raise ValueError("EP64 requires BS4/10/60/448/512")
+        if x.dtype == getattr(torch, "float4_e2m1fn_x2", None):
+            x = x.view(torch.uint8)
+        if x_scale.dtype == getattr(torch, "float8_e8m0fnu", None):
+            x_scale = x_scale.view(torch.uint8)
+        if (x.dtype != torch.uint8 or x.shape[1] != HIDDEN // 2 or not x.is_contiguous()
+                or x_scale.dtype != torch.uint8 or x_scale.shape != (len(x), HIDDEN // 32)
+                or not x_scale.is_contiguous()):
+            raise ValueError("Expected contiguous H256 E2M1 [B,2048] and UE8M0 [B,128] byte tensors")
+        output = torch.empty((len(x), HIDDEN), dtype=torch.bfloat16, device=self.stats.device)
         self.launch(self.address, self.runtime.capacity, self.epoch + 1, self.clamp,
-                    (codes, scales, ids, weights, *self.projections, output, self.stats))
+                    (x, x_scale, ids, weights, *self.projections, output, self.stats))
         self.epoch += 1
         return output
 

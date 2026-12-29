@@ -9,10 +9,93 @@ constexpr uint32_t H = 4096, I = 1536, TopK = 8, Experts = 10;
 constexpr uint32_t MaxBatch = 512, MaxSlots = MaxBatch * TopK;
 constexpr uint32_t Pitch = 416, Rows = Experts * Pitch;
 constexpr uint32_t Line = 512, StripeGroup = Stripes * Line;
-constexpr uint32_t RouteBytes = sizeof(float) + TopK * sizeof(uint32_t);
-constexpr uint32_t TokenBytes = H + RouteBytes + TopK * sizeof(float);
+constexpr uint32_t RouteBytes = TopK * (sizeof(uint32_t) + sizeof(float));
+constexpr uint32_t Rotation = 256, ScaleGroup = 32;
+static_assert(H % Rotation == 0 && I % Rotation == 0);
+constexpr uint32_t CodeBytes = H / 2, ScaleBytes = H / ScaleGroup;
+constexpr uint32_t TokenBytes = CodeBytes + ScaleBytes + RouteBytes;
 constexpr uint32_t InputBytes = (MaxBatch * TokenBytes + StripeGroup - 1) / StripeGroup * StripeGroup;
-constexpr uint32_t PartialBytes = MaxBatch * H * sizeof(float);
+constexpr uint32_t PacketBytes = (H + sizeof(float) + 63) / 64 * 64;
+constexpr uint32_t PartialBytes = MaxSlots * PacketBytes;
+constexpr uint32_t InvalidSlot = ~0U;
+
+#ifdef __NPU_DEVICE__
+__aicore__
+#endif
+constexpr uint32_t rowsFor(uint32_t batch, uint32_t expert)
+{
+    return (batch * TopK + Experts - 1 - expert) / Experts;
+}
+
+#ifdef __NPU_DEVICE__
+__aicore__
+#endif
+constexpr uint32_t stripeTokens(uint32_t batch)
+{
+    return (batch + Stripes - 1) / Stripes;
+}
+
+// Each AIV has a private BF16 [128, gate256 + up256] slot. The high
+// target bit selects the second AIV of this cube on the intra-core channel.
+constexpr uint32_t PairUB = 64 * 1024, PairRows = 128, PairStride = 2 * Rotation;
+constexpr uint32_t PairFull = 12, PairEmpty = 14, SecondAiv = 16;
+constexpr uint32_t PairColumns = I / Rotation;
+struct ProjectionJob {
+    uint32_t expert, row, count, col;
+};
+
+#ifdef __NPU_DEVICE__
+__aicore__
+#endif
+constexpr uint32_t projectionGroups(bool first, uint32_t batch)
+{
+    return batch <= 60 ? 1 : (first ? 4 : 2);
+}
+
+#ifdef __NPU_DEVICE__
+__aicore__
+#endif
+constexpr uint32_t projectionJobs(bool first, uint32_t batch)
+{
+    return Experts * projectionGroups(first, batch) * (first ? PairColumns : H / Rotation);
+}
+
+// Share the schedule between the AIC producer and both AIV consumers.
+// Align internal boundaries to M16 and preserve the exact last row.
+#ifdef __NPU_DEVICE__
+__aicore__
+#endif
+constexpr ProjectionJob projectionJob(bool first, uint32_t batch, uint32_t job)
+{
+    const uint32_t groups = projectionGroups(first, batch);
+    const uint32_t columns = first ? PairColumns : H / Rotation;
+    const uint32_t expert = job / columns / groups;
+    const uint32_t part = job / columns % groups;
+    const uint32_t rows = rowsFor(batch, expert);
+    const uint32_t align = groups * 16;
+    const uint32_t start = (rows * part + align - 1) / align * 16;
+    const uint32_t end = part + 1 == groups ? rows : (rows * (part + 1) + align - 1) / align * 16;
+    return {expert, expert * Pitch + start, end - start, job % columns * Rotation};
+}
+
+// Disjoint 32-byte slices let the AIVs publish prepacked inputs without
+// requiring a padded row count or a per-token loop.
+constexpr uint32_t CodeWorkers = 48, ScaleWorkers = 4;
+static_assert(CodeWorkers + ScaleWorkers + 3 <= Vectors);
+struct InputSlice {
+    uint32_t offset, bytes;
+};
+
+#ifdef __NPU_DEVICE__
+__aicore__
+#endif
+constexpr InputSlice inputSlice(uint32_t bytes, uint32_t worker, uint32_t workers)
+{
+    const uint32_t blocks = bytes / 32;
+    const uint32_t first = blocks * worker / workers;
+    const uint32_t end = blocks * (worker + 1) / workers;
+    return {first * 32, (end - first) * 32};
+}
 
 // All addresses are relative to one zero-initialized, 512-byte aligned SHMEM allocation.
 // Control lines are never reset. Dispatch and return each have their own generation.
@@ -23,18 +106,20 @@ constexpr uint32_t ReturnFlags = LocalFlags + Lanes * Line;
 constexpr uint32_t Histogram = ReturnFlags + World * Line;
 constexpr uint32_t Inputs = Histogram + World * 64;
 constexpr uint32_t Returned = Inputs + Hosts * InputBytes;
-constexpr uint32_t Partials = Returned + Hosts * MaxSlots * H * 2;
-constexpr uint32_t Inbox = Partials + Hosts * PartialBytes;
-constexpr uint32_t Dispatch = Inbox + Hosts * PartialBytes;
-constexpr uint32_t First = Dispatch + Rows * H;
-constexpr uint32_t Hidden = First + Rows * (2 * I) * 2;
-constexpr uint32_t Down = Hidden + Rows * I;
+constexpr uint32_t Inbox = Returned + Hosts * PartialBytes;
+constexpr uint32_t Send = Inbox + Hosts * PartialBytes;
+constexpr uint32_t Dispatch = Send + Rows * PacketBytes;
+constexpr uint32_t DispatchScale = Dispatch + Rows * H / 2;
+constexpr uint32_t Hidden = DispatchScale + Rows * ScaleBytes;
+constexpr uint32_t HiddenScale = Hidden + Rows * I / 2;
+constexpr uint32_t Down = HiddenScale + Rows * I / 32;
 constexpr uint32_t Metadata = Down + Rows * H * 2;
 constexpr uint32_t MetadataStride = MaxBatch * RouteBytes;
-constexpr uint32_t WorkspaceBytes = 320U << 20;
-static_assert(Metadata + World * MetadataStride <= WorkspaceBytes);
+constexpr uint32_t FoldPlan = Metadata + World * MetadataStride;
+constexpr uint32_t WorkspaceBytes = 208U << 20;
+static_assert(FoldPlan + MaxSlots * sizeof(uint32_t) <= WorkspaceBytes);
 static_assert(Hosts * Stripes <= Vectors && Lanes <= Vectors);
-static_assert(PartialBytes % StripeGroup == 0 && 448 * H * sizeof(float) % StripeGroup == 0);
+static_assert(TokenBytes == 2240 && PacketBytes == 4160);
 
 // Source s is handled by worker s % Vectors. Its gateway is on this
 // host at lane s % Lanes, and each source host has a dedicated UDMA QP.
@@ -62,14 +147,16 @@ struct Transfer {
 #ifdef __NPU_DEVICE__
 __aicore__
 #endif
-constexpr Transfer transfer(bool returning, uint32_t host, uint32_t remote, uint32_t stripe, uint32_t batch)
+constexpr Transfer transfer(bool returning, uint32_t host, uint32_t remote, uint32_t stripe, uint32_t batch,
+                            uint32_t packets)
 {
-    const uint32_t bytes = batch * (returning ? H * sizeof(float) : TokenBytes);
-    const uint32_t chunk = (bytes + StripeGroup - 1) / StripeGroup * Line;
-    const uint32_t src = returning ? Partials + remote * PartialBytes : Inputs + host * InputBytes;
+    const uint32_t inputChunk = (batch * TokenBytes + StripeGroup - 1) / StripeGroup * Line;
+    const uint32_t offset = returning ? stripe * stripeTokens(batch) * TopK * PacketBytes : stripe * inputChunk;
+    const uint32_t bytes = returning ? packets * PacketBytes : inputChunk;
+    const uint32_t src = returning ? Returned + remote * PartialBytes : Inputs + host * InputBytes;
     const uint32_t dst = returning ? Inbox + host * PartialBytes : src;
     const uint32_t flags = NetworkFlags + (returning * Hosts * Stripes + stripe) * Line;
-    return {src + stripe * chunk, dst + stripe * chunk, chunk,
+    return {src + offset, dst + offset, bytes,
             flags + host * Stripes * Line, flags + remote * Stripes * Line};
 }
 }  // namespace MegaMoeImpl::EP64

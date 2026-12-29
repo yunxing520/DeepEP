@@ -67,11 +67,11 @@ struct Gateway {
     __aicore__ inline void returnRow(LocalRoute route, uint32_t dst, uint32_t src) const
     {
         if (route.peer == rank) {
-            copy(base + dst, base + src, H * 2);
+            copy(base + dst, base + src, PacketBytes);
             return;
         }
         aclshmemx_udma_qp_put_nbi<uint8_t, PIPE_S, ACLSHMEMX_UDMA_OP_CONFIG_RO>(
-            base + dst, base + src, nullptr, H * 2, route.peer, route.qp);
+            base + dst, base + src, nullptr, PacketBytes, route.peer, route.qp);
     }
 
     __aicore__ inline void signal(LocalRoute route, uint32_t offset) const
@@ -84,12 +84,13 @@ struct Gateway {
     // A rank is the gateway for its device index on each of the other three
     // hosts. One AIV owns a (peer, QP) pair through PUT, commit and CQ drain.
     template<bool Return>
-    __aicore__ inline void exchange() const
+    __aicore__ inline void exchange(uint32_t packets = 0) const
     {
         const uint32_t remote = worker / Stripes;
         if (remote >= Hosts || remote == host()) return;
         const uint32_t peer = remote * Lanes + lane(), stripe = worker % Stripes;
-        const auto packet = transfer(Return, host(), remote, stripe, batch);
+        if (Return && stripe * stripeTokens(batch) >= batch) return;
+        const auto packet = transfer(Return, host(), remote, stripe, batch, packets);
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
         RocePutBytes(base + packet.dst, base + packet.src, packet.bytes, peer, scratch, stripe + 1);
         RocePublishCommit(base + packet.commit, base + Sequence, peer, scratch, stripe + 1);
@@ -129,20 +130,28 @@ struct Gateway {
         SyncAll<true>();
     }
 
-    __aicore__ inline void publish(GM_ADDR x, GM_ADDR scales, GM_ADDR ids, GM_ADDR weights) const
+    __aicore__ inline void publish(GM_ADDR x, GM_ADDR xScale, GM_ADDR ids, GM_ADDR weights) const
     {
         auto* packet = base + Inputs + host() * InputBytes;
-        for (uint32_t t = worker; t < batch; t += Vectors) copy(packet + t * H, x + t * H, H);
-        auto* meta = packet + batch * H;
-        if (worker == 0) {
-            auto seq = ub<uint32_t>(16384, 8);
+        auto* scales = packet + batch * CodeBytes;
+        auto* meta = scales + batch * ScaleBytes;
+        constexpr uint32_t metadataWorker = CodeWorkers + ScaleWorkers;
+        if (worker < CodeWorkers) {
+            const auto part = inputSlice(batch * CodeBytes, worker, CodeWorkers);
+            copy(packet + part.offset, x + part.offset, part.bytes);
+        } else if (worker < metadataWorker) {
+            const auto part = inputSlice(batch * ScaleBytes, worker - CodeWorkers, ScaleWorkers);
+            copy(scales + part.offset, xScale + part.offset, part.bytes);
+        } else if (worker == metadataWorker) {
+            copy(meta, ids, batch * TopK * sizeof(uint32_t));
+        } else if (worker == metadataWorker + 1) {
+            copy(meta + batch * TopK * sizeof(uint32_t), weights, batch * TopK * sizeof(float));
+        } else if (worker == metadataWorker + 2) {
+            auto seq = ub<uint32_t>(0, 8);
             seq.SetValue(0, epoch);
             fence<HardEvent::S_MTE3>();
             DataCopy(gm<uint32_t>(base + Sequence), seq, 8);
         }
-        if (worker == 1) copy(meta, scales, batch * 4);
-        if (worker == 2) copy(meta + batch * 4, ids, batch * TopK * 4);
-        if (worker == 3) copy(meta + batch * (4 + TopK * 4), weights, batch * TopK * 4);
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
         exchange<false>();

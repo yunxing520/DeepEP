@@ -188,6 +188,11 @@ def accuracy(
         policy="cpu_mixed_error",
         reference="cached_numpy_quantization_aware_not_bitwise",
     )
+    if config.get("mxfp4"):
+        from .mxfp4 import check_precision
+        metrics = check_precision(actual, expected)
+        report.update(mixed_error_passed=report["passed"], policy="mx_rank_fold_cosine_snr",
+                      reference=spec["numerical_contract"], **metrics)
     report["passed"] &= report["counts_equal"] and report["finite"]
     if cumulative_stats is not None:
         report["cumulative_counts_equal"] = bool(np.array_equal(cumulative_stats.cpu().numpy(), 7 + 2 * expected_local))
@@ -200,10 +205,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="smoke", help="Packaged name or JSON path")
     parser.add_argument("--bs-values", help="Only model config override, e.g. 96,4096")
-    parser.add_argument("--packtail", action="store_true", help="EP32/EP64 E640 S0 K128 bundled INT8 x INT4")
+    parser.add_argument("--packtail", action="store_true", help="EP32 E640 S0 K128 bundled INT8 x INT4")
+    parser.add_argument("--mxfp4", action="store_true", help="EP64 W4A4 FWHT256 and INT8 rank fold")
     parser.add_argument("--liquid", action="store_true", help="EP32 calibrated INT8 x INT4")
     parser.add_argument("--mode", choices=("accuracy", "perf"), default="accuracy")
-    parser.add_argument("--input", choices=("bf16", "fp8", "int8"), default="bf16")
+    parser.add_argument("--input", choices=("bf16", "fp8", "int8", "mxfp4"), default="bf16")
     parser.add_argument(
         "--routing",
         choices=("balanced", "random", "skewed", "random-balanced", "ref-balanced"),
@@ -242,8 +248,12 @@ def main():
 def run(args, config, group):
     from .backend import select_backend
 
-    if group.size() == 64 and getattr(args, "packtail", False):
+    if getattr(args, "mxfp4", False):
+        if group.size() != 64 or args.packtail or args.liquid:
+            raise ValueError("--mxfp4 requires EP64 and is exclusive with --packtail and --liquid")
         return run_ep64(args, config, group)
+    if args.input == "mxfp4":
+        raise ValueError("--input mxfp4 requires --mxfp4")
     backend = select_backend(group, max(config["bs_values"]), int(os.environ["LOCAL_WORLD_SIZE"]))
     urma = backend == "urma"
     import torch
@@ -646,24 +656,24 @@ def run(args, config, group):
 
 def run_ep64(args, config, group):
     """Four-host Case 4. Measure one fused URMA/RoCE kernel per invocation."""
+    import numpy as np
     import torch
     from deep_ep._runtime import _host_boot_id
-    from .ep64 import EP64PackTail, HOSTS, LOCAL, LOCAL_EXPERTS, WORLD, check_case
+    from .ep64 import EP64MXFP4, HOSTS, LOCAL, LOCAL_EXPERTS, WORLD, check_case
     from .golden import contract, load
-    from .liquid_quant import pack_ep32_fixture, quantize_activations
-    from .packtail import bundle
+    from .mxfp4 import CONTRACT, prepare_projections, rotate_quant_h256
     from .reference import make_weights
     from .validation import collective_check
 
     rank = group.rank()
-    config = dict(config, liquid=True)
+    config = dict(config, mxfp4=True)
     model = config["model"]
     collective_check(group, "EP64 Case 4", None, (
         config, args.input, args.routing, args.mode, args.check_tokens, args.timer, args.dual_reference,
     ))
-    if (args.input != "int8" or args.routing != "ref-balanced" or args.timer or args.dual_reference
+    if (args.input != "mxfp4" or args.routing != "ref-balanced" or args.timer or args.dual_reference
             or config.get("weight_mode", "tensor") != "tensor" or config.get("shared_dtype", "fp4") != "fp4"):
-        raise ValueError("EP64 PackTail requires INT8 ref-balanced dense fixtures and CPU Golden, timer off")
+        raise ValueError("EP64 MXFP4 requires --input mxfp4 and ref-balanced dense fixtures and CPU Golden, timer off")
     placement = group.all_gather(
         (_host_boot_id(), int(os.environ["LOCAL_RANK"]), int(os.environ["LOCAL_WORLD_SIZE"])), "EP64 topology"
     )
@@ -686,16 +696,16 @@ def run_ep64(args, config, group):
     collective_check(group, "EP64 input and output paths", error)
     rank_dir.mkdir(parents=True, exist_ok=False)
     manifest = dict(config=config, ep_size=WORLD, rank=rank, ranks_per_node=LOCAL, mode=args.mode,
-                    backend="ep64_roce", device_communication="shmem_udma_roce", api="EP64PackTail",
+                    backend="ep64_roce", device_communication="shmem_udma_roce", api="EP64MXFP4",
                     input=args.input, routing=args.routing,
-                    weights="PackTail K128 INT4", numerical_contract="liquid_k64_token_int8_v1")
+                    weights="MXFP4 E2M1 UE8M0", numerical_contract=CONTRACT, combine="int8_per_token_rank_order")
     (rank_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     raw = make_weights(LOCAL_EXPERTS, model["hidden"], model["intermediate_hidden"], config["seed"] + rank)
-    projections = pack_ep32_fixture(raw)
+    projections = tuple(prepare_projections(raw))
     del raw
     group.barrier("EP64 weight preparation")
-    op = EP64PackTail(
-        group, (bundle(w, meta, i == 0) for i, (w, meta) in enumerate(projections)),
+    op = EP64MXFP4(
+        group, projections,
         activation_clamp=config.get("activation_clamp", model.get("activation_clamp")),
     )
     del projections
@@ -706,8 +716,8 @@ def run_ep64(args, config, group):
         case = rank_dir / (f"bs_{bs}_repeat{repeat}" if repeat else f"bs_{bs}")
         case.mkdir()
         x, ids, coeff = inputs(config, rank, bs, args.routing, world=WORLD)
-        codes, scales = quantize_activations(x)
-        batch = tuple(torch.from_numpy(value).npu() for value in (codes, scales, ids, coeff))
+        codes, scales = rotate_quant_h256(torch.from_numpy(x))
+        batch = (codes.npu(), scales.npu(), torch.from_numpy(ids).npu(), torch.from_numpy(coeff).npu())
         for _ in range(config["warmup"]):
             op.forward(*batch)
         torch.npu.synchronize()
@@ -731,11 +741,18 @@ def run_ep64(args, config, group):
             torch.npu.synchronize()
             durations = [start.elapsed_time(end) * 1000 for start, end in events]
             report = summarize_rounds(group.all_gather(durations, f"EP64 forward BS={bs}"), LOCAL)
+            # Use the slowest participating rank per round for both latency and throughput.
+            tail = report["rank_max_rounds_us"]
             report.update(metric="ep64_forward_event_us", includes_route_planning=True,
-                          includes_weight_preparation=False)
+                          includes_weight_preparation=False, includes_input_rotation=False,
+                          latency_p50_us=float(np.percentile(tail, 50)),
+                          latency_p99_us=float(np.percentile(tail, 99)),
+                          global_tokens_per_second=WORLD * bs * 1e6 / report["rank_max_mean_us"])
             (case / "performance.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             if rank == 0:
-                print(f"[PERF] EP64 BS={bs} rank-max-mean={report['rank_max_mean_us']:.3f}us", flush=True)
+                print(f"[PERF] EP64 BS={bs} rank-max-mean={report['rank_max_mean_us']:.3f}us "
+                      f"p50={report['latency_p50_us']:.3f}us p99={report['latency_p99_us']:.3f}us "
+                      f"global={report['global_tokens_per_second']:.1f} tokens/s", flush=True)
     op.close()
     group.close()
 

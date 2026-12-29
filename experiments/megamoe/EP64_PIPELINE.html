@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EP64 MegaMoE · AIC / AIV 计算流水</title>
+<style>
+:root {
+  --ink:#162642; --muted:#51647a; --rule:#dbe3eb; --blue:#2459ca; --navy:#10233c;
+  --cube:#97c8ff; --v0:#65e1bc; --v1:#ffc779; --mono:"IBM Plex Mono",Menlo,Consolas,monospace;
+}
+* {box-sizing:border-box}
+html {scroll-padding-top:74px}
+body {margin:0; color:var(--ink); background:#f5f7fa; font:16px/1.78 Inter,"PingFang SC","Microsoft YaHei",sans-serif}
+header {position:sticky; top:0; z-index:5; background:#fffffff5; border-bottom:1px solid var(--rule)}
+nav,main {width:min(1192px,94%); margin:auto}
+nav,.bar,.toolbar,.controls,.selector,.flow,.key {display:flex; align-items:center; gap:12px}
+nav {height:58px; gap:26px; overflow:auto; white-space:nowrap; font-size:14px}
+nav b {margin-right:auto; display:flex; align-items:center; gap:10px; font:700 16px var(--mono)}
+nav b:before {content:""; width:18px; height:20px; transform:skew(-18deg); background:linear-gradient(90deg,#2755bd 30%,transparent 30% 36%,#1da581 36% 65%,transparent 65% 71%,#d78026 71%)}
+a {color:var(--blue); text-underline-offset:4px}
+nav a {color:var(--muted); text-decoration:none}
+nav a:hover {color:var(--blue)}
+main {padding:36px 0 70px}
+h1,h2,h3,p,figure {margin:0}
+h1 {font-size:clamp(28px,3.4vw,45px); letter-spacing:-.035em; line-height:1.25; font-weight:720}
+h2 {font-size:clamp(22px,2.2vw,29px); line-height:1.4; letter-spacing:-.02em}
+h3 {font-size:18px; margin:24px 0 7px}
+p {margin-top:10px}
+.lede {color:var(--muted); max-width:980px; font-size:17px; margin:13px 0 24px}
+.kicker {color:var(--blue); font:bold 13px var(--mono); letter-spacing:.06em; margin-bottom:10px}
+section,figure {border:1px solid var(--rule); border-radius:16px; background:white; margin:22px 0; padding:28px 32px}
+figure {color:white; background:var(--navy); border-color:var(--navy); box-shadow:0 8px 21px #16345812}
+figure h2 {font-size:22px}
+.bar,.toolbar {justify-content:space-between; flex-wrap:wrap}
+.controls,.key {flex-wrap:wrap; font-size:14px}
+.selector {background:#0a192d; border:1px solid #384d66; padding:3px; border-radius:9px; gap:2px}
+button,select {font:inherit; cursor:pointer; color:inherit; border:1px solid #47617d; background:#1a334f; padding:5px 11px; border-radius:6px}
+.selector button {border:none; background:transparent; font:600 14px var(--mono); padding:7px 12px}
+.selector button[aria-pressed=true] {background:#edf5ff; color:var(--navy)}
+button:hover:not(:disabled) {filter:brightness(1.18); border-color:white}
+button:focus-visible,select:focus-visible {outline:3px solid #ed7676; outline-offset:2px}
+button:disabled {opacity:.4; cursor:default}
+.meta {font:14px/1.75 var(--mono); color:#bfd1e4; margin:14px 0}
+.scroll {overflow:auto}
+.lanes {display:grid; grid-template-columns:76px repeat(var(--windows),minmax(76px,1fr)); gap:6px; align-items:stretch; padding:3px 3px 7px; font-size:13px}
+.lanes>* {text-align:center; display:grid; align-content:center; margin:0; line-height:1.4}
+.lanes .tick {color:#a9bfd7; height:26px; font:12px var(--mono)}
+.lanes .track {justify-content:start; text-align:left; font:600 15px var(--mono)}
+.lanes button,.idle {min-height:59px; padding:4px 1px; border:1px solid transparent; border-radius:6px}
+.lanes button {color:#10233c; font-size:12px; font-weight:500}
+.lanes button b {font:700 14px/1.5 var(--mono)}
+.cube {background:var(--cube)}
+.v0 {background:var(--v0)}
+.v1 {background:var(--v1)}
+.tail {background:repeating-linear-gradient(-45deg,#ffffff30 0 4px,transparent 4px 8px),var(--tone); opacity:.84}
+.idle {color:#9fb4cf; background:#192f49; font-size:12px}
+.lanes button[aria-pressed=true] {outline:2px solid white; outline-offset:1px; opacity:1}
+.toolbar {margin-top:9px; color:#ccdded; font-size:13px}
+.toolbar button {font-size:16px; padding:2px 11px}
+.facts,.grid {display:grid; gap:16px; grid-template-columns:repeat(2,minmax(0,1fr))}
+.facts {grid-template-columns:1fr 1.35fr 1.15fr; background:#1b3553; border-radius:10px; padding:15px 18px; margin:15px 0 10px; font-size:14px}
+.facts b,.facts span {display:block}
+.facts span {font:13px/1.65 var(--mono); color:#dbe9fa; margin-top:3px}
+figcaption {color:#bdcfe3; font-size:13px}
+small,.note {color:var(--muted); font-size:14px}
+.grid>div {background:#f5f8fc; border-radius:10px; padding:16px 20px; margin-top:14px}
+.grid h3 {margin:0}
+code,pre {font-family:var(--mono); font-size:.9em}
+code {overflow-wrap:anywhere; background:#edf2f8; border-radius:4px; padding:2px 4px}
+pre {overflow:auto; padding:15px 18px; background:#edf3fa; border-radius:8px; line-height:1.75}
+table {width:100%; border-collapse:collapse; font-size:14px; text-align:left; line-height:1.65; margin:15px 0; font-variant-numeric:tabular-nums}
+th,td {padding:10px 13px; border-bottom:1px solid var(--rule); vertical-align:top}
+th {color:#3a5373; background:#edf3f9; font-weight:600; white-space:nowrap}
+td:first-child {font-weight:600; white-space:nowrap}
+tr[data-selected=true] td {background:#edf9f5; color:#075748}
+.flow {margin:19px 0; gap:8px; flex-wrap:wrap; font-size:14px; justify-content:center; background:#f6f8fb; border-radius:10px; padding:16px}
+.flow span {color:#385477; text-align:center; font-size:13px}
+.flow b {border:1px solid #c9daed; background:#e4effe; padding:10px 14px; border-radius:8px; font-size:15px}
+.flow b.green {background:#dcf7ed; border-color:#b2e5d2}
+.flow b.gold {background:#fff0d6; border-color:#f4dbb0}
+.callout {border-left:3px solid var(--blue); padding:4px 16px; margin:16px 0; background:#f1f6ff}
+details {border-top:1px solid var(--rule); margin-top:18px; padding-top:14px}
+summary {cursor:pointer; font-weight:600}
+li+li {margin-top:6px}
+footer {font-size:14px; color:var(--muted)}
+@media(max-width:860px) {
+  main {padding-top:22px}
+  section,figure {padding:20px 16px}
+  .grid,.facts {grid-template-columns:1fr; gap:8px}
+  .facts {padding:12px}
+  .facts span {display:inline; margin-left:6px}
+  .selector button {padding:7px 8px}
+  .flow {display:grid; grid-template-columns:1fr; text-align:center}
+  nav {gap:16px; scrollbar-width:none}
+  nav::-webkit-scrollbar {display:none}
+  .controls {gap:8px}
+  .lanes {grid-template-columns:57px repeat(var(--windows),minmax(76px,1fr))}
+  th,td {min-width:145px; padding:9px}
+  td:first-child,th:first-child {min-width:60px}
+  .lanes .track,.lanes .tick:first-child {position:sticky; left:0; background:var(--navy); z-index:1}
+}
+@media print {
+  @page {size:A4 landscape; margin:12mm}
+  body {background:white; font-size:12px; print-color-adjust:exact; -webkit-print-color-adjust:exact}
+  header,.toolbar button {display:none}
+  main {width:auto; padding:0}
+  section,figure {margin:10px 0; padding:16px; box-shadow:none}
+  section {break-before:page}
+  .scroll,pre {overflow:visible}
+  .lanes {grid-template-columns:60px repeat(var(--windows),minmax(0,1fr))}
+  tr,.grid,figure,h3 {break-inside:avoid}
+  th,td {font-size:12px; padding:6px}
+  h3 {break-after:avoid}
+}
+</style>
+</head>
+<body>
+<header><nav aria-label="章节">
+  <b>DeepEP / MegaMoE</b>
+  <a href="#pair">核内时序</a><a href="#handoff">交接协议</a><a href="#forward">全卡流水</a>
+  <a href="#batch">五档 BS</a><a href="#routing">通信与归并</a><a href="#validation">验证</a>
+</nav></header>
+<main>
+<div class="kicker">EP64 · CASE 4 &nbsp; / &nbsp; ASCEND 950 &nbsp; / &nbsp; MXFP4</div>
+<h1>EP64 计算流水 · AIC 与双 AIV 协同</h1>
+<p class="lede">AIC 连续算完同一组 256 列的 gate 和 up，经 FIX 直接写入配对 AIV 的 UB。AIV0 处理偶数轮，AIV1 处理奇数轮。AIC 算下一对时，上一对已经可以做 SwiGLU 和 H256 RotateQuant。</p>
+
+<figure id="pair">
+  <div class="bar">
+    <h2>FC1 与 SwiGLUQuant 的交叠</h2>
+    <div class="controls"><span>BS</span>
+      <div class="selector" id="batches" role="group" aria-label="每卡批量"></div>
+      <label for="core">AIC</label><select id="core"></select>
+    </div>
+  </div>
+  <div id="meta" class="meta"></div>
+  <div class="scroll" id="timeline"><div class="lanes" id="lanes" aria-label="配对任务时间轴"></div></div>
+  <div class="toolbar">
+    <span>点选色块，跟踪同一个任务从 AIC 到 AIV 的交接。</span>
+    <div class="key"><button id="prev" aria-label="上一个任务">←</button><span id="position"></span><button id="next" aria-label="下一个任务">→</button></div>
+  </div>
+  <div id="facts" class="facts" aria-live="polite"></div>
+  <figcaption>横轴按 AIC 发起任务的先后排列。实色表示计算，斜纹表示归还 UB 后可继续执行的末批量化。各列展示一种可行的重叠关系，宽度没有时间单位。实际等待由 Full 和 Empty 决定。</figcaption>
+</figure>
+
+<section id="handoff">
+  <h2>一次交接的数据路径</h2>
+  <p>每卡 28 个计算组。第 c 组包含 AIC c 和全卡编号为 2c、2c+1 的两个 AIV。下文的 AIV0 和 AIV1 均指组内编号。每个 AIV 拥有独立的 128 KiB 接收区，两个 AIV 轮流接收完整的 gate/up 对。图中的 J 是全卡任务号，s 是该组从 0 开始的轮次，J = c + 28s。</p>
+  <div class="flow">
+    <b>GM · X / W1 / scale</b><span>MTE2 →</span><b>L1</b><span>MTE1 →</span><b>L0A / L0B</b>
+    <span>MMAD_MX →</span><b>L0C · FP32</b><span>FIX 转 BF16 →</span><b class="green">UB0</b><span>或</span><b class="gold">UB1</b>
+  </div>
+  <div class="grid">
+    <div><h3>AIC 按列配对</h3>
+      <p>针对同一个专家、相同的 M 行和列起点 n，依次计算 W1 的 [n, n+256) 与 [1536+n, 1792+n)。每次沿 K4096 做 8 个 K512 搬运步和 16 个 K256 乘加步。每个结果在 FP32 累加完成后经 FIX 转一次 BF16。</p>
+      <p>CATLASS 在 L1 和 L0 周转搬运与乘加所用的槽位。最后一次乘加通过 UnitFlag 通知 FIX。若目标 UB 仍被占用，FIX 在写 gate 之前等待，可通过 L0C 反压后续乘加。</p>
+    </div>
+    <div><h3>AIV 按行分批消费</h3>
+      <p>UB 每行连续存放 256 个 gate 和 256 个 up。AIV 每次读取最多 16 行，在 FP32 计算 SwiGLU，将结果舍入为 BF16 并放到独立的 8 KiB 暂存区。此前各批依次完成旋转、量化和写回。</p>
+      <p>末批 SwiGLU 一读完，AIV 即可归还接收区。随后从暂存区执行末批 FWHT 和量化。此时 AIC 可以向同一个 AIV 写下一个任务。下一次消费仍需等这个 AIV 完成本批写回。</p>
+    </div>
+  </div>
+  <h3>Full 和 Empty 如何防止覆盖</h3>
+  <div class="scroll"><table>
+    <thead><tr><th>顺序</th><th>AIC · FIX</th><th>被选中的 AIV</th><th>放行条件</th></tr></thead>
+    <tbody>
+      <tr><td>初始化</td><td>可启动首轮 gate 乘加</td><td>两个 AIV 各自在 MTE3 发一个 Empty</td><td>每个 UB 只有一个空闲许可</td></tr>
+      <tr><td>领取</td><td>等待目标 Empty，写 UB 的左半行，再写右半行</td><td>MTE2 等待 Full</td><td>gate 和 up 属于同一任务</td></tr>
+      <tr><td>交付</td><td>up 写完发 Full，下一轮换另一个 AIV</td><td>经 MTE2→V 事件后读 UB，逐批做激活和量化</td><td>两个半行都已写完</td></tr>
+      <tr><td>归还</td><td>同一 UB 每隔两轮复用</td><td>末批 SwiGLU 后经 V→MTE3 发 Empty，继续末批量化</td><td>接收区已读完，暂存区仍归本 AIV</td></tr>
+      <tr><td>排空</td><td>各回收一次 AIV0 和 AIV1 的 Empty</td><td>等待 Hidden 及 scale 写回完成</td><td>所有组到达 B2 才开始 FC2</td></tr>
+    </tbody>
+  </table></div>
+  <p class="note">组内通道号为 Full 12、Empty 14。AIC 用目标位 16 选择 AIV1，AIV0 目标位为 0。AIV 在本地等待 Full，归还时带上目标位。MTE2 在这里承担同步，gate/up 的数据由 FIX 写入 UB。</p>
+  <div class="callout"><p><strong>什么情况下能掩盖耗时？</strong> 从组内第 s 轮发出 Full 到第 s+2 轮的 gate 需要写入同一槽之前，AIV 必须完成第 s 轮的最后一次接收区读取。若 AIV 迟迟未归还，FIX 会停在 Empty。若 AIV 先完成而 AIC 还在算，AIV 会停在 Full。末批量化可与槽位复用交叠，但仍会影响该 AIV 处理下一对的时间。</p></div>
+  <h3>为什么在 FC2 前使用 GM 汇合</h3>
+  <p>每一行的 I1536 由 6 个独立的 H256 任务拼成，通常分布在 6 个 AIC 组。FC2 的每个输出列块都要读齐这 6 份数据，同一行还会被 16 个 N256 输出块复用。局部 UB→配对 AIC 的 L1 通路只能把数据送到本组。当前由 AIV 的 MTE3 写入共享的 Hidden 和 HiddenScale，各 AIC 经 MTE2 读入 L1。</p>
+  <p>这条路径省去整张 BF16 gate/up 的 GM 写回和回读。每个有效专家行减少 12,288 字节逻辑访问量。FC2 仍将分散的 BF16 列块写入 Down，Combine 按逆路由读取整行，在 4096 个值上求一个量化比例。</p>
+  <details><summary>若要把 AIV → AIC 的数据也改成直传，需要调整什么？</summary>
+    <p>可评估让一个计算组负责同一批行的全部 6 对 FC1 列块，将两个 AIV 产出的 E2M1 和 UE8M0 按 FC2 所需的布局写入本组 L1。AIC 需分别等待数据和比例就绪，在最后一个使用者完成后回收 L1 槽位。若这组还负责全部 16 个 FC2 列块，就能省去 Hidden 的跨组汇合。</p>
+    <p>代价在于并行度。BS4、10、60 每专家只有一块 M，按上述方式只能同时分给 10 个计算组，另 18 组缺少任务。BS448、512 有 40 个 FC1 行块，可试验让 FC2 也沿用这 40 块，比较 L1 占用、权重重载和节省的 GM 流量。这是后续可验证的排布，当前实现使用上文的 GM 汇合。</p>
+  </details>
+  <details><summary>每个 AIV 的 UB 地址与写回步长</summary>
+    <div class="scroll"><table><thead><tr><th>范围 · KiB</th><th>FC1 阶段用途</th><th>复用规则</th></tr></thead><tbody>
+      <tr><td>[8,16)</td><td>16 × 256 个 BF16 激活值</td><td>8 轮蝶形变换沿每行原位完成</td></tr>
+      <tr><td>[16,23)</td><td>E2M1、指数、倒数和补齐的 scale</td><td>每行写 128 B 数据、8 B 比例，GM 行步长为 768 B、48 B</td></tr>
+      <tr><td>[64,192)</td><td>FIX 直写的 128 × 512 个 BF16</td><td>左 256 列 gate，右 256 列 up。Dispatch 暂存的 token 索引在 B1 前用完</td></tr>
+      <tr><td>[200,216)</td><td>4096 个 32 位逆路由</td><td>从 Dispatch 保留至 Combine</td></tr>
+      <tr><td>[216,232)</td><td>4096 个 FP32 路由权重</td><td>从 Dispatch 保留至 Combine</td></tr>
+    </tbody></table></div>
+    <p>每次处理 16 行正好有 128 个 UE8M0 指数。向量 Gather 将每行 8 字节放到各自的 32 字节 UB 块首，MTE3 只把有效 8 字节写进 GM。尾批按实际行数传输，六个 AIV 分别写入每行的六段。</p>
+  </details>
+</section>
+<section id="forward">
+  <h2>整卡上还有三次混合核同步</h2>
+  <p>单次前向只启动一个 <code>mega_moe_ep64_mxfp4</code>。组内 Full / Empty 仅负责 FC1 交接，三次 <code>rendezvous()</code> 分别保护全卡共享的 Dispatch、Hidden、Down。每次先排空各自的流水，再执行 <code>SyncAll&lt;false&gt;()</code>。</p>
+  <div class="scroll"><table>
+    <thead><tr><th>阶段</th><th>AIC c</th><th>AIV0 · w = 2c</th><th>AIV1 · w = 2c+1</th><th>结束条件</th></tr></thead>
+    <tbody>
+      <tr><td>Dispatch</td><td>等待 B1</td><td colspan="2">按全卡 w 切分已打包输入、跨机发包、机内收取路由，构造专家行号并 GET 数据与比例</td><td>B1 · 所有 GET 完成</td></tr>
+      <tr><td>FC1 + 激活</td><td>任务 c+28s，连续算 gate 和 up</td><td>任务 c+56i，接收、激活、量化</td><td>任务 c+28+56i，接收、激活、量化</td><td>B2 · Hidden 和比例写齐</td></tr>
+      <tr><td>FC2</td><td>计算 K1536 × N256，写 BF16 Down</td><td colspan="2">w 小于 32 且分片有效时，按远端机器和分片统计回传包数。本机分片另建 FoldPlan。完成后等 B3</td><td>B3 · Down 和 FoldPlan 可读</td></tr>
+      <tr><td>Combine</td><td>本次计算结束</td><td colspan="2">按来源分工，FP32 预归并、INT8 量化、URMA PUT、RoCE 回传，按 token 轮转做 FP32 升序规约</td><td>源卡写 BF16 输出</td></tr>
+    </tbody>
+  </table></div>
+  <p><strong>仍暴露在关键路径上的等待。</strong> 首次 FC1 要等所有源的数据就绪。FC2 与回传计划生成可以并行，实际回传等 B3 后才启动。B1 之前的通信、B2 前最慢 AIV 的尾批、B3 之后的加权和网络传输都会计入整轮时间。</p>
+  <h3>H256 RotateQuant 的执行位置</h3>
+  <div class="scroll"><table>
+    <thead><tr><th>张量</th><th>产生者</th><th>送入矩阵乘的数据</th></tr></thead>
+    <tbody>
+      <tr><td>FC1 激活</td><td>上游沿 H4096 完成 16 个 H256 旋转块和 MXFP4 量化。Dispatch 按原始字节分发</td><td>uint8 [B,2048] 和 [B,128]</td></tr>
+      <tr><td>W1</td><td>按每个输出通道沿 K4096 离线旋转量化，先 gate 后 up</td><td>uint8 [10,3072,2048] 和 [10,3072,128]</td></tr>
+      <tr><td>FC2 激活</td><td>配对 AIV 先做 SwiGLU，再对 I1536 的 6 个 H256 块分别旋转量化</td><td>uint8 [4160,768] 和 [4160,48]</td></tr>
+      <tr><td>W2</td><td>沿 K1536 使用相同的基底离线旋转量化</td><td>uint8 [10,4096,768] 和 [10,4096,48]</td></tr>
+    </tbody>
+  </table></div>
+  <pre>forward(x, x_scale, ids, weights) → BF16[B,4096]
+g = min(FP32(gate), C)
+u = clamp(FP32(up), −C, C)
+z = BF16(g / (1 + exp(−g)) × u)
+Hidden, HiddenScale = MXFP4(BF16(FWHT256(FP32(z)) / 16))</pre>
+  <p>C 是模型裁剪上限。上式中的 FWHT256 表示未归一化的 8 轮和差蝶形。相邻 32 个 BF16 值共享一个 UE8M0 指数，取最大绝对值的偏置指数减 2，限制到 [0,254]。归一化后舍入到最近偶数 E2M1 编码，偶数 K 占低半字节，奇数 K 占高半字节。零值清除符号位。输入已经量化到其他基底时，调用方需从量化前的激活生成 H256 输入。</p>
+</section>
+
+<section id="batch">
+  <h2>五档负载的分块与尾部</h2>
+  <p>每个源 rank 输入 B 个 token。Case 4 有 640 个专家、TopK8、无共享专家。每卡持有连续 10 个专家，严格均衡路由下共 8B 个有效行。专家 e 的行数为 ⌊(8B+9−e)/10⌋，物理起点为 416e。</p>
+  <div class="scroll"><table>
+    <thead><tr><th>BS</th><th>有效行 / 卡</th><th>FC1 每专家 M 切分</th><th>FC1 对 / 卡</th><th>FC2 每专家 M 切分</th><th>FC2 块 / 卡</th><th>省去的 GM 读写</th></tr></thead>
+    <tbody id="batchRows"></tbody>
+  </table></div>
+  <p id="focus" class="callout"></p>
+  <p>每个 FC1 任务包含两次 N256 投影。BS4、10 选 M16，BS60 选 M64。BS448、512 的 FC1 选 M128，FC2 选 M256。组内分块的边界向上对齐 16 行，最后一块只取有效行。FC2 每个 N256 任务执行 3 个 K512 搬运步和 6 个 K256 乘加步。</p>
+  <h3>从物理行反查计算核</h3>
+  <pre>G          = 每专家的 M 分块数
+P          = FC1 的 6 对列块，或 FC2 的 16 个列块
+job        = (expert × G + m_part) × P + n_part
+AIC        = job % 28
+本组轮次   = floor(job / 28)
+FC1 接收者 = 本组轮次 % 2
+物理行区间 = [416 × expert + start, 416 × expert + end)</pre>
+  <p>以 BS448 的物理行 2599 为例。它属于本地专家 6，行内偏移 103，处于 FC1 的第 2 个 M 块 [96,192)。该行的六个 H256 任务编号为 150–155，分配给 AIC 10–15，均由各组的 AIV1 接收。FC2 将其放在第 1 个 M 块 [0,192)，任务 192–207 分给 AIC 24–27 和 0–11。两个投影共享物理行号。</p>
+</section>
+
+<section id="routing">
+  <h2>一条 token 如何在四台机器间往返</h2>
+  <p>每台 16 卡，rank 连续排列。源 rank 19 的 token 37 在 BS448、路由种子 0 时命中专家 596，所属 rank 为 59。目标机器是 3，源卡的机内编号是 3，故目标网关为 16 × 3 + 3 = 51。</p>
+  <div class="flow"><b>源卡 19</b><span>MXFP4 · RoCE →</span><b>网关 51</b><span>URMA GET →</span><b class="green">专家卡 59</b><span>INT8 · URMA PUT →</span><b>网关 51</b><span>RoCE →</span><b class="gold">源卡 19</b></div>
+  <h3>Dispatch 如何分配 56 个 AIV</h3>
+  <ol>
+    <li>编号 0–47 按 32 字节边界切分 E2M1，48–51 切分 UE8M0，52 写 INT32 专家 ID，53 写 FP32 权重，54 写 epoch。每个 token 合计 2048 + 128 + 32 + 32 = 2240 字节。</li>
+    <li>编号 w 对应机器 ⌊w/8⌋ 的第 w%8 个分片，跳过本机与 w≥32 的核。24 个发送者经 RoCE 向三台远端同号卡发送输入，每片大小为 ⌈2240B/4096⌉ × 512 字节。每对网关使用 QP1–8，QP0 留给 SHMEM。</li>
+    <li>网关收齐后向机内对端发布就绪信号。来源 s 由 w=s%56 负责，对端是这台机器的第 s%16 张卡，URMA 队列号为 ⌊s/16⌋。每张卡与机内 15 个对端各用 4 条队列，同卡直接复制。</li>
+    <li>扫描每个来源的路由，记录本卡命中并写直方图。各 AIV 同步后按来源做前缀和，每个命中分别 GET 2048 字节编码与 128 字节比例。逆路由高 14 位是物理行号，中间 6 位是源 rank，低 12 位是回传槽号。全部 GET 回收后到达 B1。</li>
+  </ol>
+  <h3>Combine 如何保持全局 rank 升序</h3>
+  <p>同一 token 在同一专家 rank 的命中，按本地专家号升序计算 FP32 加权和。对整行 H4096 求峰值并产生一个 FP32 scale。每包 4160 字节，前 4096 字节为 INT8，接着是 4 字节比例，其余为对齐空间。本地贡献也走相同量化语义。</p>
+  <pre>partial = Σ FP32(Down[row]) × FP32(weight)
+scale   = max(abs(partial)) / 127
+payload = INT8(clamp(round_even(partial / max(scale, 1e−30)), −127, 127))
+output  = BF16(按 owner_rank 升序累加 FP32(payload) × scale)</pre>
+  <p>网关把 B 个 token 划为至多 8 片，每片宽度 ⌈B/8⌉。起始 token 为 a 的分片从槽 8a 开始，按 token 和首次命中次序为同一台机器上的不同专家 rank 分配槽。机内 PUT 后追加同队列强序 epoch 提交，网关收齐后只转发有效包。空分片有接收方等待时也发提交。</p>
+  <p>源卡的 FoldPlan 将 <code>(owner_rank &lt;&lt; 12) | slot</code> 升序排列，随后从本机 Returned 或远端 Inbox 读取。示例中原始专家次序为 169、596、613、580、396、551、219、59。专家 596 的数据位于机器 3 的槽 85，源卡第七次累加才使用它。</p>
+  <div class="scroll"><table><tbody>
+    <tr><td>全局 rank</td><td>5</td><td>16</td><td>21</td><td>39</td><td>55</td><td>58</td><td><strong>59</strong></td><td>61</td></tr>
+    <tr><td>机器</td><td>0</td><td>1</td><td>1</td><td>2</td><td>3</td><td>3</td><td><strong>3</strong></td><td>3</td></tr>
+    <tr><td>槽号</td><td>66</td><td>65</td><td>66</td><td>80</td><td>88</td><td>87</td><td><strong>85</strong></td><td>86</td></tr>
+  </tbody></table></div>
+  <details><summary>对称工作区 · 每卡 208 MiB</summary>
+    <p>所有地址相对 512 字节对齐的 SHMEM 工作区。各 rank 首次初始化后同步，随后按相同顺序在创建流上执行。输入、回传使用不同提交区，检查完整 32 位 epoch。权重、调用方输入与输出另行分配。</p>
+    <div class="scroll"><table><thead><tr><th>区域</th><th>起始字节</th><th>容量 / 字节</th></tr></thead><tbody id="memory"></tbody></table></div>
+  </details>
+</section>
+
+<section id="validation">
+  <h2>验证范围与性能读法</h2>
+  <p>五档 BS 的 CPU 对照使用 <code>w4a4_mxfp4_rot_op_golden (1).py</code>。H256、E2M1 编码、UE8M0、INT8 量化以及 H4096 / I1536 单专家两层 BF16 输出均已核对。CPU 调度测试覆盖所有计算组的生产与消费配对，以及每个有效行的列块覆盖。</p>
+  <p>毕昇 dav-3510 离线编译的反汇编包含 <code>MMAD_MX.e2m1e2m1</code>、<code>FIX_L0C_TO_UB.f32</code>、<code>FIX_L0C_TO_OUT.f32</code> 和组内同步指令。四机 64 卡精度、是否发生反压、重叠比例和耗时均待实机验证。</p>
+  <div class="scroll"><table><thead><tr><th>负载</th><th>看什么</th><th>如何定位等待</th></tr></thead><tbody>
+    <tr><td>BS4 / 10</td><td>最慢 rank 的 P50 和 P99</td><td>观察首次 Full 前的 B1 等待与最后四个额外任务形成的尾部</td></tr>
+    <tr><td>BS60</td><td>时延和全局输入 token/s</td><td>观察每对的三批 16 行量化能否被后续 gate/up 掩盖</td></tr>
+    <tr><td>BS448 / 512</td><td>全局输入 token/s</td><td>观察 FIX 等 Empty、AIV 等 Full 的持续时间，以及 B2 汇合和 B3 后的网络尾部</td></tr>
+  </tbody></table></div>
+  <p>基准在预热前生成 H256 输入和两层权重。默认预热 15 轮、采样 200 轮，取后 100 轮，每轮取 64 个 rank 的最大耗时。全局吞吐为 64 × B × 10⁶ 除以这些最大耗时的均值（微秒）。精度检查包含有限性、专家计数、余弦相似度 &gt; 0.999 和 SNR &gt; 35 dB，完全一致的输出直接通过。</p>
+  <p class="note">入口参数为 <code>--config ep64 --mxfp4 --input mxfp4 --routing ref-balanced --bs-values 4,10,60,448,512</code>。输入要求按专家配额严格均衡，设备对越界 ID 和配额不符触发 trap。</p>
+</section>
+<footer>仓库内索引 · <a href="README.md">运行命令</a> · <a href="csrc/kernels/mega_moe_ep64/entry.hpp">内核入口</a> · <a href="csrc/kernels/mega_moe_ep64/projection.hpp">投影与 FIX</a> · <a href="csrc/kernels/mega_moe_ep64/layout.hpp">任务分配</a> · <a href="csrc/kernels/mega_moe_ep64/quant.hpp">旋转量化</a> · <a href="csrc/kernels/mega_moe_ep64/transport.hpp">通信</a> · <a href="python/deep_ep_experimental/megamoe/mxfp4.py">CPU 参考</a></footer>
+</main>
+<script>
+"use strict";
+const get = id => document.getElementById(id);
+const batches = [4, 10, 60, 448, 512];
+let batch = 448;
+let selected = 1;
+const groups = (bs, first) => bs <= 60 ? 1 : (first ? 4 : 2);
+const rowCount = (bs, expert) => Math.floor((8 * bs + 9 - expert) / 10);
+function boundary(rows, part, parts) {
+  return part === parts ? rows : Math.ceil(rows * part / (16 * parts)) * 16;
+}
+function describeSplit(bs, first) {
+  const count = groups(bs, first);
+  const min = rowCount(bs, 9);
+  const max = rowCount(bs, 0);
+  const sizes = [];
+  for (let i = 0; i < count; ++i) {
+    const size = rows => boundary(rows, i + 1, count) - boundary(rows, i, count);
+    sizes.push(size(min) === size(max) ? size(min) : size(min) + '–' + size(max));
+  }
+  return sizes.join(' + ');
+}
+function jobInfo(job) {
+  const parts = groups(batch, true);
+  const group = Math.floor(job / 6);
+  const expert = Math.floor(group / parts);
+  const part = group % parts;
+  const rows = rowCount(batch, expert);
+  const start = 416 * expert + boundary(rows, part, parts);
+  const end = 416 * expert + boundary(rows, part + 1, parts);
+  return {expert, start, end, col: (job % 6) * 256};
+}
+function fillTable(target, rows) {
+  const tbody = get(target);
+  for (const row of rows) {
+    const tr = tbody.insertRow();
+    for (const cell of row) tr.insertCell().textContent = cell;
+  }
+}
+fillTable('batchRows', batches.map(bs => [bs, bs * 8, describeSplit(bs, true), 60 * groups(bs, true),
+  describeSplit(bs, false), 160 * groups(bs, false), (bs * 8 * 12288 / 1048576) + ' MiB']));
+let address = 0;
+const regions = [
+  ['Sequence',512], ['NetworkFlags',32768], ['LocalFlags',8192], ['ReturnFlags',32768],
+  ['Histogram',4096], ['Inputs',4587520], ['Returned',68157440], ['Inbox',68157440], ['Send',17305600],
+  ['Dispatch',8519680], ['DispatchScale',532480], ['Hidden',3194880], ['HiddenScale',199680],
+  ['Down',34078720], ['Metadata',2097152], ['FoldPlan',16384]
+];
+fillTable('memory', regions.map(([name, size]) => {
+  const begin = address;
+  address += size;
+  return [name, begin.toLocaleString('en-US'), size.toLocaleString('en-US')];
+}));
+for (const bs of batches) {
+  const button = document.createElement('button');
+  button.textContent = bs;
+  button.onclick = () => {
+    batch = bs;
+    selected = 0;
+    draw();
+  };
+  get('batches').append(button);
+}
+for (let i = 0; i < 28; ++i) get('core').add(new Option(i, i));
+get('core').onchange = () => {
+  selected = 0;
+  draw();
+};
+const lanes = get('lanes');
+let jobs = [];
+function selectJob(index, reveal) {
+  if (index < 0 || index >= jobs.length) return;
+  selected = index;
+  const job = jobs[index];
+  const {expert, start, end, col} = jobInfo(job);
+  const sub = index % 2;
+  const worker = 2 * Number(get('core').value) + sub;
+  const count = end - start;
+  for (const button of lanes.querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', Number(button.dataset.index) === index);
+  }
+  get('position').textContent = (index + 1) + ' / ' + jobs.length;
+  get('prev').disabled = index === 0;
+  get('next').disabled = index + 1 === jobs.length;
+  get('facts').innerHTML =
+    '<div><b>J' + job + ' · 本地专家 ' + expert + '</b><span>行 [' + start + ', ' + end + ') · M' + count + '</span></div>' +
+    '<div><b>FIX → AIV' + sub + ' · 全卡编号 ' + worker + '</b><span>gate ' + col + '–' + (col+255) +
+    ' / up ' + (1536+col) + '–' + (1791+col) + '</span></div>' +
+    '<div><b>' + Math.ceil(count / 16) + ' 批 · 末批 ' + ((count - 1) % 16 + 1) + ' 行</b>' +
+    '<span>每行回写 128 B + 8 B 比例</span></div>';
+  if (reveal) {
+    const cell = lanes.querySelector('.cube[aria-pressed=true]');
+    const area = get('timeline');
+    area.scrollLeft = Math.max(0, cell.getBoundingClientRect().left - area.getBoundingClientRect().left + area.scrollLeft - 86);
+  }
+}
+get('prev').onclick = () => selectJob(selected - 1, true);
+get('next').onclick = () => selectJob(selected + 1, true);
+function draw() {
+  const core = Number(get('core').value);
+  const pairs = 60 * groups(batch, true);
+  jobs = [];
+  for (let j = core; j < pairs; j += 28) jobs.push(j);
+  [...get('batches').children].forEach((button, i) => {
+    button.setAttribute('aria-pressed', batches[i] === batch);
+    get('batchRows').rows[i].dataset.selected = batches[i] === batch;
+  });
+  get('meta').textContent = 'BS ' + batch + '　/　每卡 ' + pairs + ' 对　/　AIC ' + core + ' 负责 ' + jobs.length +
+    ' 对　/　全卡 AIV ' + (2 * core) + ' 与 ' + (2 * core + 1);
+  get('focus').textContent = 'BS' + batch + '　AIC 0–' + (pairs % 28 - 1) + ' 各算 ' + Math.ceil(pairs / 28) +
+    ' 对，其余各算 ' + Math.floor(pairs / 28) + ' 对。' + (batch <= 60 ?
+    '只有前四个计算组的 AIV0 有第二个任务，首轮交付与末批排空占比值得重点观察。' :
+    '每个 AIV 至少连续接收四对任务，关注槽位能否及时归还。');
+  const windows = jobs.length + 2;
+  lanes.style.setProperty('--windows', windows);
+  lanes.replaceChildren();
+  function label(name, text) {
+    const cell = document.createElement('div');
+    cell.className = name;
+    cell.textContent = text;
+    lanes.append(cell);
+  }
+  label('tick', '轮次 →');
+  for (let i = 0; i < windows; ++i) label('tick', i < jobs.length ? 's = ' + i : (i === jobs.length ? '排空' : 'B2 前'));
+  for (let lane = -1; lane <= 1; ++lane) {
+    const title = lane < 0 ? 'AIC' : 'AIV' + lane;
+    label('track', title);
+    for (let i = 0; i < windows; ++i) {
+      const tail = lane >= 0 && i % 2 === lane;
+      const index = lane < 0 ? i : i - (tail ? 2 : 1);
+      if (index < 0 || index >= jobs.length) {
+        label('idle', index < 0 ? '等 Full' : (lane < 0 && i === jobs.length ? '收 Empty' : '等 B2'));
+        continue;
+      }
+      const cell = document.createElement('button');
+      cell.className = lane < 0 ? 'cube' : 'v' + lane + (tail ? ' tail' : '');
+      if (tail) cell.style.setProperty('--tone', 'var(--v' + lane + ')');
+      cell.dataset.index = index;
+      const action = lane < 0 ? 'gate + up' : tail ? '末批量化' : '激活 · 归还';
+      cell.innerHTML = '<b>J' + jobs[index] + '</b>' + action;
+      cell.setAttribute('aria-label', title + ' 任务 ' + jobs[index] + ' ' + action);
+      cell.onclick = () => selectJob(index, false);
+      lanes.append(cell);
+    }
+  }
+  selectJob(selected, true);
+}
+draw();
+const collapsed = [];
+window.addEventListener('beforeprint', () => {
+  for (const item of document.querySelectorAll('details:not([open])')) {
+    collapsed.push(item);
+    item.open = true;
+  }
+});
+window.addEventListener('afterprint', () => {
+  for (const item of collapsed.splice(0)) item.open = false;
+});
+</script>
+</body>
+</html>

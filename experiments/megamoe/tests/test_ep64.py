@@ -3,122 +3,114 @@
 from pathlib import Path
 import shutil
 import subprocess
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from deep_ep_experimental.megamoe import golden
 from deep_ep_experimental.megamoe.benchmark import _global_routes, load_config
-from deep_ep_experimental.megamoe.liquid_quant import ACTIVATION_SCALES, calibrated_forward, ep32_metadata, quantize_weights
-from deep_ep_experimental.megamoe.packtail import bundle
+from deep_ep_experimental.megamoe.ep64 import BATCHES
 
 
-def unpack_projection(records, metadata):
-    """Expand K128 PackTail records once, retaining their physical gate/up order."""
-    e, n, width = records.shape
-    k = width * 32 // 17
-    if (records.dtype != np.uint8 or metadata.dtype != np.uint8 or n % 256 or k % 128
-            or width != k // 128 * 68 or metadata.shape != (e, n, k // 64, 2)):
-        raise ValueError("Invalid PackTail records or FIX metadata")
-    weight = np.empty((e, k, n), dtype=np.int8)
-    for expert in range(e):
-        tiles = records[expert].reshape(n // 256, k // 128, 17408)
-        planes = tiles[..., :16384].reshape(n // 256, k // 128, 2, 256, 32).transpose(0, 3, 1, 2, 4)
-        codes = np.stack((planes & 15, planes >> 4), axis=-2).reshape(n, k // 64, 64)
-        params = tiles[..., 16384:].reshape(n // 256, k // 128, 2, 256, 2)
-        step, offset = params.transpose(2, 0, 3, 1, 4).reshape(2, n, k // 64, 1)
-        decoded = codes.astype(np.uint16) * step + offset
-        if decoded.max() > 255 or step.min() < 1 or step.max() > 16:
-            raise ValueError("Invalid LiquidQuant step or byte overflow")
-        weight[expert] = (decoded.astype(np.uint8) ^ 128).view(np.int8).reshape(n, k).T
-    # Match the ten-bit multiplier mantissa used by calibrated_forward.
-    fix = metadata.reshape(e, -1)[:, -8 * n:].view("<u4")[:, ::2]
-    scale = (fix & np.uint32(0xffffe000)).view("<f4")
-    if not np.isfinite(scale).all() or (scale <= 0).any():
-        raise ValueError("Expected positive finite PackTail multipliers")
-    return weight, scale
-
-
-def activate(first, token_scale, clamp):
-    """Undo interleaving in each 256-column tile before applying the per-token scale."""
-    import torch
-
-    tiles = first.float().reshape(len(first), -1, 2, 128)
-    tiles = tiles * (token_scale / ACTIVATION_SCALES[0]).reshape(-1, 1, 1, 1)
-    gate, up = tiles.unbind(dim=2)
-    gate = gate.clamp_max(clamp)
-    up = up.clamp(-clamp, clamp)
-    hidden = (gate * torch.sigmoid(gate) * up).to(torch.bfloat16).flatten(1)
-    return (hidden.float() / ACTIVATION_SCALES[1]).round().clamp(-128, 127).to(torch.int8)
-
-
-@pytest.mark.parametrize("bs", [448, 512])
+@pytest.mark.parametrize("bs", BATCHES)
 def test_four_host_roundtrip(bs):
-    """Reconstruct source prefixes, padded M tiles, gateway slots and four FP32 partials."""
-    config = dict(load_config("e640"), liquid=True)
-    spec = golden.contract(config, 64, bs, "int8", "ref-balanced", 0)
-    assert spec["numerical_contract"] == "liquid_k64_token_int8_v1"
+    """Check the rank quotas and independently reconstruct each compressed return stripe."""
+    config = dict(load_config("ep64"), mxfp4=True)
+    assert tuple(config["bs_values"]) == BATCHES
+    spec = golden.contract(config, 64, bs, "mxfp4", "ref-balanced", 0)
+    assert spec["numerical_contract"] == "ep64_prepacked_h256_e2m1_ue8m0_rank_i8_v2"
     ids = _global_routes(bs, 64, 640, 8, 0).reshape(64, bs, 8)
-    tokens = np.arange(64 * bs).reshape(64, bs)
-    weights = np.random.default_rng(42).integers(-9, 10, ids.shape)
-    partials = np.zeros((4, 64, bs), np.int64)
-    for rank in range(64):
-        sources, token, slot = np.nonzero(ids // 10 == rank)
-        experts = ids[sources, token, slot] % 10
-        histogram = np.bincount(sources * 10 + experts, minlength=640).reshape(64, 10)
-        counts = histogram.sum(axis=0)
-        np.testing.assert_array_equal(counts, (bs * 8 + 9 - np.arange(10)) // 10)
-        prefix = histogram.cumsum(axis=0) - histogram
-        row = np.empty(len(experts), np.int64)
-        for index, (source, expert) in enumerate(zip(sources, experts)):
-            row[index] = expert * 416 + prefix[source, expert]
-            prefix[source, expert] += 1
-        assert len(np.unique(row)) == bs * 8
-        assert np.all(row % 416 < counts[row // 416])
-        assert np.all((counts - 208 > 0) & (counts - 208 <= 208))
-        route = ((row << 18) | (sources << 12) | (token * 8 + slot)).astype(np.uint32)
-        src = (route >> 12) % 64
-        gateway = src % 16
-        offset = (src // 16) * 4096 + route % 4096
-        origin = offset // 4096 * 16 + gateway
-        t, j = np.divmod(offset % 4096, 8)
-        values = tokens[sources, token] * 641 + rank * 10 + (route >> 18) // 416
-        np.add.at(partials[rank // 16], (origin, t), values * weights[origin, t, j])
-    expected = ((tokens[:, :, None] * 641 + ids) * weights).sum(axis=2)
-    np.testing.assert_array_equal(partials.sum(axis=0), expected)
+    quotas = (bs * 8 + 9 - np.arange(10)) // 10
+    np.testing.assert_array_equal(np.bincount(ids.ravel()), np.tile(quotas, 64))
+    group = (bs + 7) // 8
+    for src in range(64):
+        owners = ids[src] // 10
+        for start in range(0, bs, group):
+            stripe = owners[start:start + group]
+            packets = [stripe[stripe // 16 == host] for host in range(4)]
+            cursor = [0] * 4
+            for ranks in stripe:
+                gather = []
+                for rank in ranks:
+                    host = rank // 16
+                    slot = start * 8 + cursor[host]
+                    gather.append((int(rank) << 12) | slot)
+                    cursor[host] += 1
+                received = [packets[key >> 16][(key & 4095) - start * 8] for key in sorted(gather)]
+                np.testing.assert_array_equal(received, np.sort(ranks))
+            assert cursor == list(map(len, packets))
 
 
-def test_packtail_expert_matches_integer_oracle():
+def test_ep64_dispatch_passes_through_prepacked_input(monkeypatch):
     torch = pytest.importorskip("torch")
-    rng = np.random.default_rng(17)
-    x = rng.integers(-127, 128, (3, 4096), dtype=np.int8)
-    scales = np.array([1 / 128, 1 / 256, 1 / 1024], dtype=np.float32)
-    projections = []
-    reference = []
-    for index, (n, k) in enumerate(((3072, 4096), (4096, 1536))):
-        w = quantize_weights(rng.standard_normal((n, k), dtype=np.float32) * 0.02)
-        reference.append(w)
-        meta = ep32_metadata(w, ACTIVATION_SCALES[index])
-        projection = bundle(w.packed[None], meta[None], index == 0)
-        weight, scale = unpack_projection(*projection)
-        projections.append((torch.from_numpy(weight[0]).int(), torch.from_numpy(scale[0])))
+    from deep_ep_experimental.megamoe.ep64 import EP64MXFP4
 
-    def project(rows, index):
-        weight, scale = projections[index]
-        return ((rows.int() @ weight).float() * scale).bfloat16()
+    stream = object()
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(
+        current_stream=lambda: stream, is_current_stream_capturing=lambda: False), raising=False)
+    calls = []
+    op = EP64MXFP4.__new__(EP64MXFP4)
+    op.runtime = SimpleNamespace(ensure_alive=lambda: None, capacity=208 << 20)
+    op.address, op.stream, op.epoch, op.clamp = 512, stream, 0, 20.0
+    op.projections = [object() for _ in range(4)]
+    op.stats = torch.empty(16, dtype=torch.int32)
+    op.launch = lambda *args: calls.append(args)
+    codes = torch.randint(256, (4, 2048), dtype=torch.uint8)
+    scales = torch.randint(128, (4, 128), dtype=torch.uint8)
+    ids = torch.zeros((4, 8), dtype=torch.int32)
+    coeff = torch.ones((4, 8))
+    result = op.forward(codes, scales, ids, coeff)
+    assert result.dtype == torch.bfloat16 and result.shape == (4, 4096)
+    assert len(calls) == op.epoch == 1
+    expected = (codes, scales, ids, coeff, *op.projections, result, op.stats)
+    assert all(a is b for a, b in zip(calls[0][-1], expected, strict=True))
+    for x, sf in ((codes.bfloat16(), scales), (codes, scales[:, :64]), (codes, scales.float())):
+        with pytest.raises(ValueError, match="E2M1"):
+            op.forward(x, sf, ids, coeff)
+    assert len(calls) == op.epoch == 1
+    with pytest.raises(ValueError, match="input mxfp4"):
+        golden.contract(dict(load_config("ep64"), mxfp4=True), 64, 4, "bf16", "ref-balanced", 0)
 
-    first = project(torch.from_numpy(x), 0)
-    hidden = activate(first, torch.from_numpy(scales), 1.0)
-    actual = project(hidden, 1).float().numpy()
-    expected = calibrated_forward(x, *reference, clamp=1.0, token_scale=scales)
-    np.testing.assert_array_equal(actual, expected)
+
+def test_fwht_e2m1_rounding_and_zero():
+    torch = pytest.importorskip("torch")
+    from deep_ep_experimental.megamoe import mxfp4
+
+    x = torch.zeros(2, 256)
+    x[0, 0] = 16
+    rotated = mxfp4.fwht_block(x)
+    assert torch.all(rotated[0] == 1) and torch.all(rotated[1] == 0)
+    x[0, :10] = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5, 6, -0.25, -6])
+    packed, scales = mxfp4.quantize_mxfp4(x)
+    assert scales[0, 0] == 127 and torch.all(scales[1] == 0)
+    assert packed[0, :5].tolist() == [0x20, 0x42, 0x64, 0x76, 0xF0]
+    assert torch.all(packed[1] == 0)
+
+
+def test_weighted_rank_fold_before_quantization():
+    torch = pytest.importorskip("torch")
+    from deep_ep_experimental.megamoe import mxfp4
+
+    ids = torch.tensor([[2, 1, 0], [0, 1, 2]])
+    coeff = torch.tensor([[1., -0.5, 2.], [0., 0., 0.]])
+    out = torch.zeros(2, 4)
+    first = torch.tensor([[1., 2., 3., 1.]] * 2).bfloat16()
+    second = torch.tensor([[1., 4., -1., 2.]] * 2).bfloat16()
+    mxfp4.fold_owner(out, ids, coeff, 0, [first, second])
+    partial = 2 * first[0].float() - 0.5 * second[0].float()
+    scale = partial.abs().max() / 127
+    assert torch.equal(out[0], (partial / scale).round() * scale)
+    assert torch.all(out[1] == 0)
+    q, sf = mxfp4.quantize_combine(out[1:])
+    assert not q.any() and sf.item() == 0
 
 
 def test_ep64_rejects_invalid_geometry():
-    config = dict(load_config("e640"), liquid=True)
+    config = dict(load_config("ep64"), mxfp4=True)
     config["model"]["num_experts"] = 320
     with pytest.raises(ValueError, match="E640"):
-        golden.contract(config, 64, 448, "int8", "ref-balanced", 0)
+        golden.contract(config, 64, 448, "mxfp4", "ref-balanced", 0)
 
 
 def test_urma_routes_and_roce_stripes(tmp_path):
@@ -157,25 +149,68 @@ int main() {
         assert(owners.size() == (Lanes - 1) * Hosts && flags.size() == owners.size());
         assert(metadata.size() == World);
     }
-    for (uint32_t batch : {448U, 512U}) {
+    for (uint32_t batch : {4U, 10U, 60U, 448U, 512U}) {
+        for (uint32_t workers : {CodeWorkers, ScaleWorkers}) {
+            const auto bytes = batch * (workers == CodeWorkers ? CodeBytes : ScaleBytes);
+            uint32_t offset = 0;
+            for (uint32_t w = 0; w < workers; ++w) {
+                const auto part = inputSlice(bytes, w, workers);
+                assert(part.offset == offset && part.bytes && part.bytes % 32 == 0);
+                offset += part.bytes;
+            }
+            assert(offset == bytes);
+        }
+        for (bool first : {true, false}) {
+            const auto jobs = projectionJobs(first, batch);
+            std::set<uint32_t> tiles;
+            uint32_t next[Vectors] = {};
+            for (uint32_t w = 0; w < Vectors; ++w) next[w] = w / 2 + (w % 2) * Cubes;
+            for (uint32_t c = 0; c < Cubes; ++c) {
+                for (uint32_t j = c; j < jobs; j += Cubes) {
+                    auto block = projectionJob(first, batch, j);
+                    assert(block.expert == block.row / Pitch && block.expert < Experts);
+                    assert(block.row % 16 == 0 && block.count > 0);
+                    assert(block.count <= (first ? PairRows : 256));
+                    if (first) {
+                        const uint32_t w = 2 * c + (j / Cubes) % 2;
+                        assert(next[w] == j);
+                        next[w] += Vectors;
+                    }
+                    for (uint32_t r = block.row; r < block.row + block.count; ++r) {
+                        assert(r % Pitch < rowsFor(batch, block.expert));
+                        assert(block.col % Rotation == 0 && block.col < (first ? I : H));
+                        assert(tiles.insert(r * H + block.col).second);
+                    }
+                }
+            }
+            if (first) for (auto j : next) assert(j >= jobs);
+            assert(tiles.size() == batch * TopK * (first ? I : H) / Rotation);
+        }
         assert(batch * RouteBytes <= MetadataStride);
         assert((batch * RouteBytes) % 32 == 0);
         for (uint32_t host = 0; host < Hosts; ++host) {
             std::set<uint32_t> flags, writes;
             for (bool returning : {false, true}) {
                 const auto stride = returning ? PartialBytes : InputBytes;
-                const auto size = batch * (returning ? H * sizeof(float) : TokenBytes);
+                const auto size = batch * (returning ? TopK * PacketBytes : TokenBytes);
                 for (uint32_t peer = 0; peer < Hosts; ++peer) {
                     if (host == peer) continue;
                     uint32_t covered = 0;
                     for (uint32_t stripe = 0; stripe < Stripes; ++stripe) {
-                        auto tx = transfer(returning, host, peer, stripe, batch);
-                        auto rx = transfer(returning, peer, host, stripe, batch);
+                        const auto start = stripe * stripeTokens(batch);
+                        if (returning && start >= batch) break;
+                        const auto packets = returning ? std::min(batch - start, stripeTokens(batch)) * TopK : 0;
+                        auto tx = transfer(returning, host, peer, stripe, batch, packets);
+                        auto rx = transfer(returning, peer, host, stripe, batch, packets);
+                        if (returning) {
+                            const auto empty = transfer(true, host, peer, stripe, batch, 0);
+                            assert(empty.bytes == 0 && empty.commit == tx.commit);
+                        }
                         assert(tx.commit == rx.wait && tx.wait == rx.commit);
                         assert(tx.wait >= NetworkFlags && tx.wait < LocalFlags && tx.wait % Line == 0);
                         assert(flags.insert(tx.wait).second);
-                        assert(tx.bytes == rx.bytes && tx.bytes % Line == 0);
-                        assert(tx.src == (returning ? Partials + peer * stride : Inputs + host * stride) + covered);
+                        assert(tx.bytes == rx.bytes && tx.bytes % (returning ? 64 : Line) == 0);
+                        assert(tx.src == (returning ? Returned + peer * stride : Inputs + host * stride) + covered);
                         assert(rx.dst == (returning ? Inbox : Inputs) + peer * stride + covered);
                         assert(writes.insert(rx.dst).second);
                         covered += tx.bytes;
@@ -183,7 +218,8 @@ int main() {
                     assert(covered >= size && covered <= stride);
                 }
             }
-            assert(flags.size() == 2 * (Hosts - 1) * Stripes);
+            const auto active = (batch + stripeTokens(batch) - 1) / stripeTokens(batch);
+            assert(flags.size() == (Hosts - 1) * (Stripes + active));
         }
     }
 }

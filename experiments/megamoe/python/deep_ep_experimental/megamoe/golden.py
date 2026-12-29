@@ -30,21 +30,27 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
 
     if world <= 0 or config["model"]["num_experts"] % world:
         raise ValueError("Global experts must divide positive EP size")
-    if input_kind not in ("bf16", "fp8", "int8") or routing not in ("balanced", "random", "skewed", "random-balanced", "ref-balanced"):
+    if input_kind not in ("bf16", "fp8", "int8", "mxfp4") or routing not in ("balanced", "random", "skewed", "random-balanced", "ref-balanced"):
         raise ValueError("Invalid Golden input/routing")
+    if input_kind == "mxfp4" and not config.get("mxfp4"):
+        raise ValueError("--input mxfp4 requires --mxfp4")
     if input_kind == "int8" and (not config.get("liquid") or config["model"]["num_shared_experts"]
                                 or bs not in (448, 512) or routing != "ref-balanced"):
         raise ValueError("INT8 input requires PackTail S0 and ref-balanced")
     token_indices(bs, check_tokens)
     # 权重/输入或参考算法变化自动失效；编译参数、性能轮数不影响 Golden。
     source = inspect.getsource(numerics) + inspect.getsource(reference) + inspect.getsource(inputs) + Path(__file__).read_text(encoding="utf-8")
+    if config.get("mxfp4"):
+        from . import mxfp4
+        from .ep64 import check_case
+        if world != 64 or input_kind != "mxfp4" or routing != "ref-balanced" or config.get("liquid"):
+            raise ValueError("MXFP4 requires EP64 --input mxfp4 ref-balanced")
+        check_case(config["model"], bs)
+        source += inspect.getsource(mxfp4)
     if config.get("liquid"):
         from . import liquid_quant
-        if world == 64 and input_kind == "int8":
-            from .ep64 import check_case
-            check_case(config["model"], bs)
-        elif input_kind not in ("bf16", "int8") or world != 32 or not 256 < bs <= 512:
-            raise ValueError("LiquidQuant requires EP32 with 257..512 tokens or EP64 Case 4 INT8")
+        if input_kind not in ("bf16", "int8") or world != 32 or not 256 < bs <= 512:
+            raise ValueError("LiquidQuant requires EP32 with 257..512 tokens")
         source += inspect.getsource(liquid_quant)
     if routing in ("random-balanced", "ref-balanced"):
         from .benchmark import ROUTING_SEED, _global_routes, random_balanced_indices
@@ -63,7 +69,8 @@ def contract(config, world, bs, input_kind, routing, check_tokens):
         input=input_kind,
         routing=routing,
         check_tokens=check_tokens,
-        numerical_contract=("liquid_k64_token_int8_v1" if input_kind == "int8" else
+        numerical_contract=(mxfp4.CONTRACT if config.get("mxfp4") else
+                            "liquid_k64_token_int8_v1" if input_kind == "int8" else
                             "liquid_k64_calibrated_post_gmm2_v1" if config.get("liquid") else
                             "ascend_pre_quant_route_weight_v1" if config["model"].get("topk_weights_type", 0) else "ascend_post_gmm2_route_weight_v1"),
     )
@@ -148,6 +155,9 @@ def generate(config, spec, ranks, *, workers=DEFAULT_WORKERS, chunk_tokens=256):
         raise ValueError("Need positive workers/chunk_tokens and distinct source ranks")
     if any(not 0 <= rank < spec["world"] for rank in ranks):
         raise ValueError("Golden source rank exceeds EP size")
+    if config.get("mxfp4"):
+        from . import mxfp4
+        return mxfp4.generate(spec, ranks, chunk_tokens)
     model, bs, world = spec["model"], spec["bs"], spec["world"]
     token_input = spec["numerical_contract"] == "liquid_k64_token_int8_v1"
     liquid = token_input or spec["numerical_contract"] == "liquid_k64_calibrated_post_gmm2_v1"
@@ -313,10 +323,11 @@ def main():
     parser.add_argument("--config", default="smoke")
     parser.add_argument("--bs-values")
     parser.add_argument("--liquid", action="store_true")
+    parser.add_argument("--mxfp4", action="store_true")
     parser.add_argument("--ep-size", type=int, required=True)
     parser.add_argument("--ranks", required=True, help="Source ranks on this host, e.g. 0-7")
     parser.add_argument("--golden-dir", type=Path, default=Path("benchmark-golden"))
-    parser.add_argument("--input", choices=("bf16", "fp8", "int8"), default="bf16")
+    parser.add_argument("--input", choices=("bf16", "fp8", "int8", "mxfp4"), default="bf16")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed", "random-balanced", "ref-balanced"), default="balanced")
     parser.add_argument("--check-tokens", type=int, default=0)
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
@@ -333,6 +344,8 @@ def main():
     from .timer.__main__ import parse_ranks
 
     config, ranks = load_config(args.config, args.bs_values), parse_ranks(args.ranks)
+    if args.mxfp4:
+        config["mxfp4"] = True
     if args.liquid:
         config["liquid"] = True
     if args.ep_size <= 0 or any(rank >= args.ep_size for rank in ranks):

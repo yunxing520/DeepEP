@@ -1,0 +1,116 @@
+#pragma once
+
+#include "layout.hpp"
+#include <type_traits>
+#include <catlass/gemm/block/block_mmad.hpp>
+#include <catlass/gemm/dispatch_policy.hpp>
+#include <catlass/gemm/gemm_type.hpp>
+#include <catlass/layout/layout.hpp>
+#include <tla/layout.hpp>
+
+namespace MegaMoeImpl::EP64 {
+template<class T, class Layout>
+__aicore__ inline auto tensor(GM_ADDR ptr, Layout layout)
+{
+    AscendC::GlobalTensor<T> data;
+    data.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(ptr));
+    return tla::MakeTensor(data, layout, Catlass::Arch::PositionGM{});
+}
+
+// FIX writes two N256 results to adjacent columns of the same AIV's
+// mailbox. Wait once per pair and publish only after the up store.
+struct PairDestination {
+    uint32_t rows, subBlock, offset;
+};
+
+constexpr AscendC::FixpipeConfig PairConfig{AscendC::CO2Layout::ROW_MAJOR, true};
+struct PairStore {
+    template<class TensorL0C>
+    __aicore__ inline void operator()(const PairDestination& out, const TensorL0C& src, uint8_t unitFlag) const
+    {
+        const uint32_t target = out.subBlock * SecondAiv;
+        if (out.offset == 0) asc_sync_intra_wait(PIPE_FIX, target | PairEmpty);
+        AscendC::LocalTensor<bfloat16_t> dst(AscendC::TPosition::VECCALC,
+            PairUB + out.offset * sizeof(bfloat16_t), PairRows * PairStride - out.offset);
+        AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> params{};
+        params.mSize = out.rows;
+        params.nSize = Rotation;
+        params.srcStride = tla::get<1, 1>(src.stride()) / tla::get<0, 0>(src.stride());
+        params.dstStride = PairStride;
+        params.quantPre = ::QuantMode_t::F322BF16;
+        params.unitFlag = unitFlag;
+        params.dualDstCtl = 0;
+        params.subBlockId = out.subBlock;
+        AscendC::Fixpipe<bfloat16_t, float, PairConfig>(dst, src.data()[src.layout()(src.coord())], params);
+        if (out.offset != 0) asc_sync_intra_arrive(PIPE_FIX, target | PairFull);
+    }
+};
+
+template<class Base>
+struct PairedCopy : Base {
+    template<class> using CopyL0CToDst = PairStore;
+};
+
+// Both operands are K-contiguous E2M1, with one E8M0 byte per 32 K values.
+// Each tile spans all of K so the accumulator is rounded only once by FIX.
+template<uint32_t K, uint32_t N, uint32_t M>
+__aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch)
+{
+    using Arch = Catlass::Arch::Ascend950;
+    using Row = Catlass::layout::RowMajor;
+    using Col = Catlass::layout::ColumnMajor;
+    using F4 = float4_e2m1x2_t;
+    using Scale = float8_e8m0_t;
+    using Policy = Catlass::Gemm::MmadMx<Arch, true, 8>;
+    using L1 = tla::Shape<tla::Int<M>, tla::Int<256>, tla::Int<512>>;
+    using L0 = tla::Shape<tla::Int<M>, tla::Int<256>, tla::Int<256>>;
+    auto layoutA = tla::MakeLayout<F4, Row>(Rows, K);
+    auto layoutB = tla::MakeLayout<F4, Col>(K, N);
+    auto scaleA = tla::MakeMxScaleLayout<Scale, Row, false>(Rows, K / 32);
+    auto scaleB = tla::MakeMxScaleLayout<Scale, Col, true>(K / 32, N);
+    constexpr bool first = N == 2 * I;
+    static_assert(!first || M <= PairRows);
+    using BaseCopy = Catlass::Gemm::Tile::PackedMxTileCopyTla<
+        Arch, F4, Row, F4, Col, Scale, decltype(scaleA), Scale, decltype(scaleB), bfloat16_t, Row, void>;
+    using Copy = std::conditional_t<first, PairedCopy<BaseCopy>, BaseCopy>;
+    using Block = Catlass::Gemm::Block::BlockMmadTla<Policy, L1, L0, F4, F4, bfloat16_t, void, Copy>;
+    Catlass::Arch::Resource<Arch> resource;
+    Block mm(resource);
+    auto a = tensor<F4>(x, layoutA);
+    auto sa = tensor<Scale>(sx, scaleA);
+    for (uint32_t job = AscendC::GetBlockIdx(); job < projectionJobs(first, batch); job += Cubes) {
+        const auto block = projectionJob(first, batch, job);
+        auto b = tensor<F4>(w + block.expert * N * K / 2, layoutB);
+        auto sb = tensor<Scale>(sw + block.expert * N * K / 32, scaleB);
+        auto ta = GetTile(a, tla::MakeCoord(block.row, 0), tla::MakeShape(block.count, K));
+        auto tsa = GetTile(sa, tla::MakeCoord(block.row, 0), tla::MakeShape(block.count, K / 32));
+        const Catlass::GemmCoord shape(block.count, Rotation, K);
+        for (uint32_t half = 0; half < (first ? 2U : 1U); ++half) {
+            const uint32_t col = block.col + half * I;
+            auto tb = GetTile(b, tla::MakeCoord(0, col), tla::MakeShape(K, Rotation));
+            auto tsb = GetTile(sb, tla::MakeCoord(0, col), tla::MakeShape(K / 32, Rotation));
+            if constexpr (first) {
+                PairDestination dst{block.count, (job / Cubes) % 2, half * Rotation};
+                mm(ta, tb, dst, shape, tsa, tsb);
+            } else {
+                auto c = tensor<bfloat16_t>(y, tla::MakeLayout<bfloat16_t, Row>(Rows, N));
+                auto tc = GetTile(c, tla::MakeCoord(block.row, col), tla::MakeShape(block.count, Rotation));
+                mm(ta, tb, tc, shape, tsa, tsb);
+            }
+        }
+    }
+    if constexpr (first) {
+        asc_sync_intra_wait(PIPE_FIX, PairEmpty);
+        asc_sync_intra_wait(PIPE_FIX, SecondAiv | PairEmpty);
+    }
+}
+
+template<uint32_t K, uint32_t N>
+__aicore__ inline void groupedGemm(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch)
+{
+    if (batch <= 10) project<K, N, 16>(x, sx, w, sw, y, batch);
+    else if (batch == 60) project<K, N, 64>(x, sx, w, sw, y, batch);
+    else if constexpr (N == 2 * I) project<K, N, PairRows>(x, sx, w, sw, y, batch);
+    else project<K, N, 256>(x, sx, w, sw, y, batch);
+}
+}  // namespace MegaMoeImpl::EP64
