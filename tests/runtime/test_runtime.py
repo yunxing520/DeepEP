@@ -237,12 +237,21 @@ def test_capacity_rejection(value):
         "tcp://127.0.0.1:65536",
         "tcp://127.0.0.1:1/",
         "udp://127.0.0.1:9000",
+        "tcp6://::1:9000",
+        "tcp6://[127.0.0.1]:9000",
+        "tcp6://[::1]:65536",
     ],
 )
 def test_invalid_endpoint(monkeypatch, value):
     monkeypatch.setenv("DEEPEP_SHMEM_ENDPOINT", value)
     with pytest.raises(ValueError):
         _runtime.endpoint()
+
+
+@pytest.mark.parametrize("value", ["tcp://127.0.0.1:9000", "tcp6://[2001:db8::1]:9000"])
+def test_shmem_endpoint(monkeypatch, value):
+    monkeypatch.setenv("DEEPEP_SHMEM_ENDPOINT", value)
+    assert _runtime.endpoint() == value
 
 
 def test_host_boot_id_is_read_from_proc(monkeypatch):

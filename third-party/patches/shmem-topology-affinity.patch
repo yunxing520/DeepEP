@@ -1,0 +1,12 @@
+diff --git a/src/host/transport/topo/rootinfo/aclshmemi_xml_parser.cpp b/src/host/transport/topo/rootinfo/aclshmemi_xml_parser.cpp
+--- a/src/host/transport/topo/rootinfo/aclshmemi_xml_parser.cpp
++++ b/src/host/transport/topo/rootinfo/aclshmemi_xml_parser.cpp
+@@ -25,7 +25,7 @@
+ constexpr size_t MAX_TAG_NAME_LEN = 32;
+ constexpr size_t MAX_ATTRS_PER_TAG = 8;
+ constexpr size_t MAX_ATTR_NAME_LEN = 48;
+-constexpr size_t MAX_ATTR_VALUE_LEN = 64;
++constexpr size_t MAX_ATTR_VALUE_LEN = 128;
+
+ bool is_name_start(char ch)
+ {

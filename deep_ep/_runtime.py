@@ -45,12 +45,18 @@ def integer(name, value, minimum, maximum):
 
 def endpoint():
     value = os.environ.get("DEEPEP_SHMEM_ENDPOINT", "")
-    if not value.startswith("tcp://") or len(value) >= 64:
-        raise ValueError("Set DEEPEP_SHMEM_ENDPOINT=tcp://<IPv4>:<unused-port>")
-    host, separator, port = value[6:].partition(":")
+    if len(value) >= 64:
+        raise ValueError("DEEPEP_SHMEM_ENDPOINT must fit the SHMEM endpoint buffer")
+    if value.startswith("tcp6://["):
+        host, separator, port = value[8:].partition("]:")
+        ipaddress.IPv6Address(host)
+    elif value.startswith("tcp://"):
+        host, separator, port = value[6:].partition(":")
+        ipaddress.IPv4Address(host)
+    else:
+        raise ValueError("Set DEEPEP_SHMEM_ENDPOINT to tcp://IPv4:port or tcp6://[IPv6]:port")
     if not separator or not port.isdecimal() or not 1024 <= int(port) <= 65535:
         raise ValueError("DEEPEP_SHMEM_ENDPOINT requires an unprivileged TCP port")
-    ipaddress.IPv4Address(host)
     return value
 
 
