@@ -90,6 +90,35 @@ __simd_vf__ inline void compactRoutes(__ubuf__ uint32_t* ids, __ubuf__ int32_t* 
     StoreUnAlignPost(size, tail, 0);
 }
 
+// Each register covers one expert on all 64 sources. Reduce the full
+// histogram and both worker prefixes from the same gathered values.
+__simd_vf__ inline void rankPrefixes(__ubuf__ uint32_t* histogram, __ubuf__ uint32_t* result, uint32_t worker)
+{
+    using namespace AscendC::Reg;
+    auto full = CreateMask<uint32_t, MaskPattern::ALL>();
+    RegTensor<int32_t> source;
+    Arange(source, 0);
+    RegTensor<uint32_t> offsets, values, sum, prefix, zero;
+    Muls(offsets, reinterpret_cast<RegTensor<uint32_t>&>(source), 16U, full);
+    Duplicate(zero, 0U);
+    MaskReg before, beforeSecond;
+    Compares<uint32_t, AscendC::CMPMODE::LT>(before, offsets, worker * 16, full);
+    Compares<uint32_t, AscendC::CMPMODE::LT>(beforeSecond, offsets, (worker + Vectors) * 16, full);
+    UnalignRegForStore stream;
+    for (uint16_t e = 0; e < Experts; ++e) {
+        Gather(values, histogram + e, offsets, full);
+        Reduce<ReduceType::SUM>(sum, values, full);
+        StoreUnAlign<uint32_t, PostLiteral::POST_MODE_UPDATE>(result, sum, stream, 1U);
+        Select(prefix, values, zero, before);
+        Reduce<ReduceType::SUM>(sum, prefix, full);
+        StoreUnAlign<uint32_t, PostLiteral::POST_MODE_UPDATE>(result, sum, stream, 1U);
+        Select(prefix, values, zero, beforeSecond);
+        Reduce<ReduceType::SUM>(sum, prefix, full);
+        StoreUnAlign<uint32_t, PostLiteral::POST_MODE_UPDATE>(result, sum, stream, 1U);
+    }
+    StoreUnAlignPost(result, stream, 0);
+}
+
 struct Router : Gateway {
     uint32_t used = 0;
 
@@ -196,17 +225,27 @@ struct Router : Gateway {
         fence<HardEvent::MTE2_S>();
         auto offsets = ub<uint32_t>(32768, 16);
         auto rowBases = ub<uint32_t>(32832, 16);
+        auto prefixTable = ub<uint32_t>(33024, 64);
+        if constexpr (Replica) {
+            fence<HardEvent::MTE2_V>();
+            asc_vf_call<rankPrefixes>(reinterpret_cast<__ubuf__ uint32_t*>(hist.GetPhyAddr()),
+                                      reinterpret_cast<__ubuf__ uint32_t*>(prefixTable.GetPhyAddr()), worker);
+            fence<HardEvent::V_S>();
+        }
         if (Replica || worker == 0) {
             uint32_t baseRow = 0;
             for (uint32_t i = Experts; i < 16; ++i) offsets.SetValue(i, 0);
             for (uint32_t e = 0; e < Experts; ++e) {
                 uint32_t total = 0;
-                for (uint32_t s = 0; s < World; ++s) total += hist.GetValue(s * 16 + e);
                 if constexpr (Replica) {
+                    total = prefixTable.GetValue(e * 3);
                     rowBases.SetValue(e, baseRow);
                     baseRow += (total + 15) / 16 * 16;
                     if (baseRow > Rows) trap();
-                } else if (total != rowsFor(batch, e)) trap();
+                } else {
+                    for (uint32_t s = 0; s < World; ++s) total += hist.GetValue(s * 16 + e);
+                    if (total != rowsFor(batch, e)) trap();
+                }
                 offsets.SetValue(e, total);
             }
         }
@@ -226,7 +265,8 @@ struct Router : Gateway {
             if (begin[source / Vectors] == end) continue;
             for (uint32_t e = 0; e < Experts; ++e) {
                 uint32_t prefix = Replica ? rowBases.GetValue(e) : e * Pitch;
-                for (uint32_t s = 0; s < source; ++s) prefix += hist.GetValue(s * 16 + e);
+                if constexpr (Replica) prefix += prefixTable.GetValue(e * 3 + 1 + source / Vectors);
+                else for (uint32_t s = 0; s < source; ++s) prefix += hist.GetValue(s * 16 + e);
                 offsets.SetValue(e, prefix);
             }
             uint32_t prevToken = MaxBatch, prevRow = 0;
