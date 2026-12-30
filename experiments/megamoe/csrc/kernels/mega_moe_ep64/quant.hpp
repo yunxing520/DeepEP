@@ -179,6 +179,7 @@ constexpr AscendC::Reg::CastTrait ExpandInt = {AscendC::Reg::RegLayout::UNKNOWN,
 
 // Load only the experts selected by this token. The first row initializes
 // the register accumulator, and the peak is reduced before spilling the sum.
+template<uint16_t FixedRows = 0>
 __simd_vf__ inline void foldPeak(__ubuf__ bfloat16_t* rows, __ubuf__ float* coefficients,
                                 uint16_t count, __ubuf__ float* sum)
 {
@@ -186,13 +187,14 @@ __simd_vf__ inline void foldPeak(__ubuf__ bfloat16_t* rows, __ubuf__ float* coef
     auto mask = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> peak, value, weight, acc;
     RegTensor<bfloat16_t> src;
+    RegTensor<float> firstWeight;
+    LoadAlign<float, LoadDist::DIST_BRC_B32>(firstWeight, coefficients);
     Duplicate(peak, 0.f);
     for (uint16_t i = 0; i < H / 64; ++i) {
         LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(src, rows + i * 64);
         Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(value, src, mask);
-        LoadAlign<float, LoadDist::DIST_BRC_B32>(weight, coefficients);
-        Mul(acc, value, weight, mask);
-        for (uint16_t j = 1; j < count; ++j) {
+        Mul(acc, value, firstWeight, mask);
+        for (uint16_t j = 1; j < (FixedRows ? FixedRows : count); ++j) {
             LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(src, rows + j * H + i * 64);
             Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(value, src, mask);
             LoadAlign<float, LoadDist::DIST_BRC_B32>(weight, coefficients + j);
@@ -204,6 +206,20 @@ __simd_vf__ inline void foldPeak(__ubuf__ bfloat16_t* rows, __ubuf__ float* coef
         Max(peak, peak, value, mask);
     }
     StoreAlign(sum + H, peak, mask);
+}
+
+// Most tokens have one to four hits on this host. Give the compiler a
+// constant trip count for these cases while retaining the TopK order.
+__aicore__ inline void foldRows(__ubuf__ bfloat16_t* rows, __ubuf__ float* coefficients,
+                               uint16_t count, __ubuf__ float* sum)
+{
+    switch (count) {
+        case 1: asc_vf_call<foldPeak<1>>(rows, coefficients, count, sum); break;
+        case 2: asc_vf_call<foldPeak<2>>(rows, coefficients, count, sum); break;
+        case 3: asc_vf_call<foldPeak<3>>(rows, coefficients, count, sum); break;
+        case 4: asc_vf_call<foldPeak<4>>(rows, coefficients, count, sum); break;
+        default: asc_vf_call<foldPeak<>>(rows, coefficients, count, sum); break;
+    }
 }
 
 // Scale belongs to the full FP32 contribution of one expert rank for one token.

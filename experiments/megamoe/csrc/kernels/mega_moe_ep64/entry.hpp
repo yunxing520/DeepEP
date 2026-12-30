@@ -827,8 +827,8 @@ struct Router : Gateway {
                     if (!size) continue;
                     auto packet = ub<uint8_t>(36864 + outputSlot * PacketBytes, PacketBytes);
                     auto* payload = reinterpret_cast<__ubuf__ int8_t*>(packet.GetPhyAddr());
-                    asc_vf_call<foldPeak>(reinterpret_cast<__ubuf__ bfloat16_t*>(rows.GetPhyAddr()) + offset * H,
-                                          reinterpret_cast<__ubuf__ float*>(coeff.GetPhyAddr()) + offset, size, acc);
+                    foldRows(reinterpret_cast<__ubuf__ bfloat16_t*>(rows.GetPhyAddr()) + offset * H,
+                             reinterpret_cast<__ubuf__ float*>(coeff.GetPhyAddr()) + offset, size, acc);
                     PipeBarrier<PIPE_V>();
                     WaitFlag<HardEvent::MTE3_V>(outputSlot);
                     asc_vf_call<encode>(acc, payload);
@@ -998,7 +998,7 @@ struct Router : Gateway {
                 ++i;
             } while (i < used && (routes.GetValue(i) & ((1U << RowShift) - 1)) == key);
             fence<HardEvent::MTE2_V>();
-            asc_vf_call<foldPeak>(reinterpret_cast<__ubuf__ bfloat16_t*>(value.GetPhyAddr()),
+            asc_vf_call<foldPeak<>>(reinterpret_cast<__ubuf__ bfloat16_t*>(value.GetPhyAddr()),
                                   reinterpret_cast<__ubuf__ float*>(coeff.GetPhyAddr()) + first,
                                   static_cast<uint16_t>(i - first), acc);
             fence<HardEvent::V_MTE2>();
