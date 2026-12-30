@@ -139,7 +139,11 @@ def core_events(row, cube, host_fold, states):
                 else:
                     until(event, '等待分片与本机通知', 'wait')
                 if sliced:
-                    until(detail + 1, '等待机内就绪与发起 ID 读取', 'wait')
+                    if row_ready and group and row[20 + group]:
+                        until(20 + group, '等待首个机内分片', 'wait')
+                        until(detail + 1, '按就绪分片读取 ID 与等待余片', 'transfer')
+                    else:
+                        until(detail + 1, '等待机内就绪与发起 ID 读取', 'wait')
                     until(detail + 2, '等待读取 ID', 'transfer')
                 elif group == 1 and row[20]:
                     until(20, '提交对端 G3 输入', 'transfer')
