@@ -78,6 +78,7 @@ int main(int argc, char**) {
             }
             assert(row <= WaveRows);
             std::vector<uint32_t> first(WaveRows), second(WaveRows);
+            std::vector<uint32_t> sectorOwner(WaveRows / SectorRows, InvalidSlot);
             uint32_t notices = 0, count1 = 0, count2 = 0;
             for (uint32_t phase = phaseFor(2*w); phase <= phaseFor(2*w+1); ++phase) {
                 Wave active{memory, epoch, phase};
@@ -110,7 +111,14 @@ int main(int argc, char**) {
                     WaveCursor<false,256> cursor{active};
                     ProjectionJob t;
                     for (uint32_t j=core; cursor.next(j,t); j+=Cubes) {
-                        assert(j / Cubes < 32 && t.count && t.count<=256 && t.row%16==0);
+                        assert(j < ColumnSlots && t.count && t.count<=256 && t.row%SectorRows==0);
+                        assert(j % DownColumns == t.col / Rotation);
+                        const uint32_t tile = phase * ColumnSlots + j / DownColumns;
+                        for (uint32_t i=t.row; i<t.row+t.count; i+=SectorRows) {
+                            auto& leader = sectorOwner[i / SectorRows];
+                            assert(leader == InvalidSlot || leader == tile);
+                            leader = tile;
+                        }
                         for (uint32_t i=t.row; i<t.row+t.count; ++i) {
                             assert(i<WaveRows && (owner[i]==-1 || owner[i]==int(t.expert)));
                             auto bit = 1u << (t.col/Rotation);

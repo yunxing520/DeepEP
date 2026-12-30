@@ -120,6 +120,7 @@ def core_events(row, cube, host_fold, states):
         else:
             until(1, '打包输入与序号同步', 'route')
             sliced = bool(row[30])
+            row_ready = sliced and bool(row[145])
             late_submit = sliced and row[96] > row[2]
             if sliced and row[96] and not late_submit:
                 until(96, '等首批输入分片', 'wait')
@@ -161,6 +162,8 @@ def core_events(row, cube, host_fold, states):
                 if late_submit:
                     until(96, '准备尾批输入', 'control')
                     until(97, '提交尾批输入分片', 'transfer')
+                if row_ready:
+                    until(145, '首波逆映射发布', 'control')
                 gather(2)
                 if not sliced:
                     gather(3)
@@ -168,6 +171,8 @@ def core_events(row, cube, host_fold, states):
             for index in range(phases):
                 prefix = f'W{index + 1} '
                 if activation:
+                    if row_ready and index:
+                        until(16 + index, '逆映射发布', 'control')
                     split = phases == 3 and index > 0
                     first = 62 if index == 2 else 32
                     for slot in range(first, first + 30 if split else 95, 3):
@@ -178,12 +183,16 @@ def core_events(row, cube, host_fold, states):
                         until(slot + 2, 'SwiGLU 与 H256 量化', 'activation')
                     if split and index == 1:
                         until(13, '等待配对 AIC 回收', 'pair')
-                        until(14, '等待 W2 FC2 与本机通知', 'wait')
+                        if not row_ready:
+                            until(14, '等待 W2 FC2 与本机通知', 'wait')
                     else:
                         until(19, '等待配对 AIC 回收', 'pair')
                 else:
-                    until(19, '规划回传' if not index else '等待 FC2 与本机通知',
-                          'route' if not index else 'wait')
+                    if row_ready and index:
+                        until(19, '切换至按行归并', 'control')
+                    else:
+                        until(19, '规划回传' if not index else '等待 FC2 与本机通知',
+                              'route' if not index else 'wait')
                 if not index:
                     if sliced and activation:
                         gather(3)
@@ -192,17 +201,20 @@ def core_events(row, cube, host_fold, states):
             if sliced:
                 if activation:
                     phase = '分段 2' if row[26] else f'W{phases}'
-                    until(20, f'等待 {phase} FC2 与本机通知', 'wait')
+                    if row_ready:
+                        until(20, '切换至按行归并', 'control')
+                    else:
+                        until(20, f'等待 {phase} FC2 与本机通知', 'wait')
 
                 def fold_detail(group):
                     detail = 1 + 3 * group
                     if row[detail]:
                         until(detail, '读取归并计划和槽位', 'route')
                         if row[detail + 1]:
-                            until(detail + 1, '首块路由与等待所需 FC2 行', 'wait')
+                            until(detail + 1, '首块路由与逆映射等待' if row_ready else '首块路由与等待所需 FC2 行', 'wait')
                         if row[96 + group] and row[124 + group]:
                             until(96 + group, '读取逆映射', 'transfer')
-                            until(124 + group, '首批 BF16 行读取与系数准备', 'transfer')
+                            until(124 + group, '首批 FC2 行就绪检查及 BF16 拉取' if row_ready else '首批 BF16 行读取与系数准备', 'transfer')
                             until(detail + 2, '加权与 INT8 编码、后续行读取及写回', 'fold')
                         else:
                             until(detail + 2, '读取映射、拉取 BF16、加权与 INT8 编码', 'fold')

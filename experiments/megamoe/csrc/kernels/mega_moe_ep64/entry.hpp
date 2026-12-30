@@ -721,14 +721,59 @@ struct Router : Gateway {
 #endif
     }
 
-    // Each cube owns a disjoint subset of output columns and rows. The
-    // gateway can read the phase after all participating stores are visible.
-    __aicore__ inline void announceDown(uint32_t phase) const
+    // Map visibility and FC2 completion have separate dependencies. A
+    // gateway can prepare the read list while the corresponding AICs run.
+    __aicore__ inline void announceMaps(uint32_t phase) const
     {
         if (worker / 2 >= Lanes) return;
         const Wave wave{base, epoch, phase};
-        for (uint32_t i = 0; i < Cubes; ++i) wave.wait(CubeReady, phase * Cubes + i);
-        announce(DownReady, phase, phase);
+        for (uint32_t g = 0; g < Hosts; ++g)
+            if (phaseFor(g) == phase) wave.wait(GroupReady, g);
+        announce(MapReady, phase, phase);
+    }
+
+    static constexpr uint32_t chunkRows = 12;
+
+    // The row flags live in the same peer GM as the BF16 outputs. Fetch
+    // ready contributions immediately, retaining their original TopK slots
+    // so out-of-order DMA completion cannot change FP32 accumulation order.
+    __aicore__ inline void readContributions(LocalTensor<bfloat16_t> rows, LocalTensor<float> coeff,
+                                            LocalTensor<uint32_t> map, LocalTensor<float> weights,
+                                            const uint64_t* peers, const uint16_t* positions,
+                                            uint32_t count, uint32_t entries, uint32_t bank) const
+    {
+        auto flags = ub<uint32_t>(12800, chunkRows * 8);
+        uint64_t markers[chunkRows], data[chunkRows];
+        const uint32_t bankRow = bank * WaveRows;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t laneId = positions[i] >> 8;
+            const uint32_t index = positions[i] & 255;
+            const uint32_t row = bankRow + map.GetValue(laneId * entries + index);
+            markers[i] = peers[laneId] + RowReady + (row / SectorRows) * Line;
+            data[i] = peers[laneId] + WaveDown + row * H * 2;
+            coeff.SetValue(i, weights.GetValue(index));
+        }
+        uint32_t pending = (1U << count) - 1;
+        const uint64_t start = GetSystemCycle();
+        while (pending) {
+            fence<HardEvent::S_MTE2>();
+            for (uint32_t i = 0; i < count; ++i)
+                if (pending & (1U << i))
+                    DataCopy(flags[i * 8], gm<uint32_t>(reinterpret_cast<GM_ADDR>(markers[i])), 8);
+            fence<HardEvent::MTE2_S>();
+            uint32_t available = 0;
+            for (uint32_t i = 0; i < count; ++i)
+                if ((pending & (1U << i)) && flags.GetValue(i * 8) == epoch)
+                    available |= 1U << i;
+            if (available) {
+                fence<HardEvent::S_MTE2>();
+                for (uint32_t i = 0; i < count; ++i)
+                    if (available & (1U << i))
+                        DataCopy(rows[i * H], gm<bfloat16_t>(reinterpret_cast<GM_ADDR>(data[i])), H);
+                pending &= ~available;
+            }
+            if (pending && GetSystemCycle() - start > MEGAMOE_ROCE_WAIT_TIMEOUT_CYCLES) trap();
+        }
     }
 
     __aicore__ inline void foldSource(uint32_t group, uint32_t& ready) const
@@ -753,14 +798,12 @@ struct Router : Gateway {
         const uint32_t begin = firstToken + cuts.GetValue(part);
         const uint32_t end = firstToken + cuts.GetValue(part + 1);
         if constexpr (TraceWords == 256) trace.event(detail);
-        const uint32_t rowBase = WaveDown + wave.bank() * WaveRows * H * 2;
         uint64_t peers[Lanes];
         for (uint32_t i = 0; i < Lanes; ++i)
-            peers[i] = reinterpret_cast<uint64_t>(peerBase(host() * Lanes + i) + rowBase);
+            peers[i] = reinterpret_cast<uint64_t>(peerBase(host() * Lanes + i));
         auto ids = ub<uint32_t>(0, 128);
         auto weights = ub<float>(512, 128);
         auto map = ub<uint32_t>(1024, Lanes * 128);
-        constexpr uint32_t chunkRows = 12;
         constexpr uint32_t rowOffset = 49152;
         static_assert(rowOffset + 2 * chunkRows * H * sizeof(bfloat16_t) <= 248 * 1024);
         auto sum = ub<float>(16384, H + 64);
@@ -774,8 +817,6 @@ struct Router : Gateway {
             DataCopy(ids, gm<uint32_t>(meta + offset * TopK * 4), entries);
             DataCopy(weights, gm<float>(meta + (width + offset) * TopK * 4), entries);
             fence<HardEvent::MTE2_S>();
-            // Only wait for lanes whose inverse maps and BF16 rows are used.
-            // Reading the maps before the matching commit can see stale rows.
             // Compact the local TopK positions once, in Golden order. The
             // offsets let each DMA bank hold as many whole tokens as fit.
             uint16_t positions[16 * TopK];
@@ -795,7 +836,7 @@ struct Router : Gateway {
             }
             for (uint32_t i = 0; i < Lanes; ++i) {
                 if (((needed & ~ready) >> i) & 1U)
-                    RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + DownReady +
+                    RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + MapReady +
                                    (phase * Lanes + i) * Line), epoch, host() * Lanes + i);
             }
             ready |= needed;
@@ -822,14 +863,8 @@ struct Router : Gateway {
                 const uint32_t baseHit = offsets[start];
                 uint32_t t = start + 1;
                 while (t < stop - first && offsets[t + 1] <= baseHit + chunkRows) ++t;
-                for (uint32_t hit = baseHit; hit < offsets[t]; ++hit) {
-                    const uint32_t laneId = positions[hit] >> 8;
-                    const uint32_t index = positions[hit] & 255;
-                    const uint32_t row = map.GetValue(laneId * entries + index);
-                    auto* src = reinterpret_cast<GM_ADDR>(peers[laneId]) + row * H * 2;
-                    DataCopy(rows[(hit - baseHit) * H], gm<bfloat16_t>(src), H);
-                    coeff.SetValue(hit - baseHit, weights.GetValue(index));
-                }
+                readContributions(rows, coeff, map, weights, peers, positions + baseHit,
+                                  offsets[t] - baseHit, entries, wave.bank());
                 if constexpr (TraceWords == 256) {
                     if (first == begin && !start) {
                         // Only the first bank has no previous vector work
@@ -890,7 +925,7 @@ struct Router : Gateway {
                 if (last && (stripe == FirstStripes - 1 || stripe == Stripes - 1 ||
                              (DownPhases == 3 && stripe + 1 == FirstStripes + MiddleStripes)))
                     for (uint32_t i = 0; i < Lanes; ++i)
-                        wave.wait(DownReady, phase * Lanes + i);
+                        wave.wait(MapReady, phase * Lanes + i);
                 if (!window) trace.event(100 + 2 * group);
                 const uint32_t limit = cuts.GetValue(16 + window);
                 trace.event(48 + window);
@@ -1122,7 +1157,6 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             log.mark(index == 2 ? 14 : 10);
             groupedGemm<I, H>(base + WaveHidden + row * I / 2, base + WaveScale + row * I / ScaleGroup,
                               w2, meta2, base + WaveDown + row * H * 2, batch, nullptr, log, wave);
-            wave.publishDown(index);
             log.mark(index == 1 && DownPhases == 3 ? 11 : 19);
         }
 #elif defined(__DAV_C310_VEC__)
@@ -1133,7 +1167,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
         trace.counter(98, ReturnRows);
         trace.counter(99, batch);
 #endif
-        // A DownReady line remains valid for the entire wave. Reuse each
+        // A MapReady line remains valid for the entire wave. Reuse each
         // worker's observed lanes across both groups of the same wave.
         uint32_t firstReady = 0, secondReady = 0;
         if (router.worker % 2 == 0) {
@@ -1148,19 +1182,20 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.planSource(3);
             for (uint32_t index = 1; index < DownPhases; ++index) {
                 router.trace = trace.nextWave(index);
+                router.announceMaps(index);
+                router.trace.event(16 + index);
                 router.activate(clamp, nullptr, {base, epoch, index});
                 router.trace.mark(index == 1 && DownPhases == 3 ? 13 : 19);
-                router.announceDown(index);
-                if (index == 1 && DownPhases == 3) router.trace.event(14);
             }
         } else {
             router.gatherSource(1);
             router.sendInput(true);
             router.planSource(1);
+            router.announceMaps(0);
+            trace.nextWave().event(17);
             router.gatherSource(2);
             router.planSource(2);
             trace.mark(19);
-            router.announceDown(0);
             router.trace = trace.nextWave();
             router.trace.mark(19);
             router.foldSource(1, firstReady);

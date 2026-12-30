@@ -20,11 +20,21 @@ struct Wave {
     }
 
 #ifdef __DAV_C310_CUBE__
-    __aicore__ inline void publishDown(uint32_t phase) const
+    __aicore__ inline void publishTile(uint32_t job, const ProjectionJob& tile) const
     {
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-        publish(CubeReady, phase * Cubes + AscendC::GetBlockIdx());
+        const uint32_t slot = index * ColumnSlots + job;
+        if (job % DownColumns != DownColumns - 1) {
+            publish(ColumnReady, slot);
+            return;
+        }
+        // Only wait on earlier jobs of this exact M tile. No AIC can
+        // depend on a later job, including when jobs wrap past core 27.
+        for (uint32_t col = 1; col < DownColumns; ++col)
+            wait(ColumnReady, slot - col);
+        for (uint32_t row = tile.row; row < tile.row + tile.count; row += SectorRows)
+            publish(RowReady, (bank() * WaveRows + row) / SectorRows);
     }
 #endif
 

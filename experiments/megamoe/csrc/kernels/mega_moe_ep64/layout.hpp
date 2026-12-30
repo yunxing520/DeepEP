@@ -197,15 +197,22 @@ constexpr uint32_t GatherReady = HistogramReady + Hosts * Cubes * Line;
 constexpr uint32_t LayoutReady = GatherReady + Hosts * Cubes * Line;
 constexpr uint32_t GroupReady = LayoutReady + 2 * Line;
 constexpr uint32_t PairReady = GroupReady + Hosts * Line;
-constexpr uint32_t CubeReady = PairReady + Hosts * MaxGroupPairs * Line;
-constexpr uint32_t DownReady = CubeReady + DownPhases * Cubes * Line;
-constexpr uint32_t PlanReady = DownReady + DownPhases * Lanes * Line;
+constexpr uint32_t MapReady = PairReady + Hosts * MaxGroupPairs * Line;
+constexpr uint32_t PlanReady = MapReady + DownPhases * Lanes * Line;
 constexpr uint32_t FoldReady = PlanReady + Hosts * Stripes * Line;
 constexpr uint32_t StripeReady = FoldReady + Hosts * Stripes * MaxFoldParts * Line;
 // Keep the input and local control region at the same address across
 // consecutive small/large launches on the shared replica workspace.
 constexpr uint32_t WindowFlags = StripeReady + Hosts * Stripes * Line;
-constexpr uint32_t WaveEnd = WindowFlags + ReturnWindows * Hosts * Stripes * Line;
+// The 16 column producers for an M tile own consecutive flags. The
+// last column collects them and commits the M16 sectors to peer readers.
+constexpr uint32_t DownColumns = H / Rotation;
+constexpr uint32_t ColumnSlots = Cubes * 32;
+constexpr uint32_t ColumnReady = WindowFlags + ReturnWindows * Hosts * Stripes * Line;
+constexpr uint32_t RowReady = ColumnReady + DownPhases * ColumnSlots * Line;
+constexpr uint32_t SectorRows = 16;
+constexpr uint32_t WaveEnd = RowReady + 2 * (WaveRows / SectorRows) * Line;
+static_assert(WaveRows % SectorRows == 0 && DownColumns == 16);
 static_assert(!HostFold || WaveEnd <= ReplicaWorkspaceBytes - 2 * World * Line);
 static_assert(Hosts * Stripes <= Vectors && Lanes <= Vectors);
 static_assert(TokenBytes == 2240 && PacketBytes == 4160);
