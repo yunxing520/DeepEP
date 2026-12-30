@@ -117,9 +117,20 @@ struct Gateway {
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
         RocePutBytes(base + packet.dst, base + packet.src, packet.bytes, peer, scratch, stripe + 1);
         RocePublishCommit(base + packet.commit, base + Sequence, peer, scratch, stripe + 1);
-        RoceFinishOutstanding(peer, scratch, stripe + 1);
+        if constexpr (!Replica) RoceFinishOutstanding(peer, scratch, stripe + 1);
         RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
                        epoch, peer, scratch, stripe + 1);
+    }
+
+    // A received commit is sufficient for consumers. Retire both outbound
+    // phases on their original QP owner before the next invocation can reuse
+    // the input, return and sequence buffers.
+    __aicore__ inline void retire() const
+    {
+        const uint32_t remote = worker / Stripes, stripe = worker % Stripes;
+        if (remote >= Hosts || remote == host() || stripe >= activeStripes(batch)) return;
+        auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
+        RoceFinishOutstanding(remote * Lanes + lane(), scratch, stripe + 1);
     }
 
     // Only after all RoCE stripes arrive may local peers start their GETs.

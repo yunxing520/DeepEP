@@ -520,6 +520,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
     trace.mark(12);
 #ifdef __DAV_C310_VEC__
     router.combine(output, packetCount);
+    if constexpr (Replica) router.retire();
 #endif
     PipeBarrier<PIPE_ALL>();
     trace.mark(17);
