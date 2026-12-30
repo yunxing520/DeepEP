@@ -30,7 +30,7 @@ struct PairDestination {
 constexpr AscendC::FixpipeConfig PairConfig{AscendC::CO2Layout::ROW_MAJOR, true};
 struct PairStore {
     template<class TensorL0C>
-    __aicore__ inline void operator()(const PairDestination& out, const TensorL0C& src, uint8_t unitFlag) const
+    __aicore__ inline void operator()(const PairDestination& out, const TensorL0C& src, uint8_t unitFlag = 0) const
     {
         // The normal path alternates AIVs. With host folding, the low
         // flag bit and the UB address alternate together on AIV0.
@@ -79,10 +79,18 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
     using Col = Catlass::layout::ColumnMajor;
     using F4 = float4_e2m1x2_t;
     using Scale = float8_e8m0_t;
-    using Policy = Catlass::Gemm::MmadMx<Arch, true, 8>;
-    using L1 = tla::Shape<tla::Int<M>, tla::Int<256>, tla::Int<512>>;
-    using L0 = tla::Shape<tla::Int<M>, tla::Int<256>, tla::Int<256>>;
     constexpr bool first = N == 2 * I;
+    // FC1 has room for two complete 112x256 FP32 accumulators. Use
+    // separate FIX credits for Gate and Up to keep MMAD issuing.
+    constexpr bool alternateC = HostFold && first && M <= 128;
+    constexpr uint32_t gateK = 1024;
+    constexpr uint32_t downK = 768;
+    constexpr uint32_t transferK = HostFold ? (first ? gateK : downK) : 512;
+    constexpr uint32_t scaleTiles = HostFold ? K / transferK : 8;
+    static_assert(!HostFold || K % transferK == 0);
+    using Policy = Catlass::Gemm::MmadMx<Arch, !alternateC, scaleTiles, alternateC ? 2 : 1>;
+    using L1 = tla::Shape<tla::Int<M>, tla::Int<256>, tla::Int<transferK>>;
+    using L0 = tla::Shape<tla::Int<M>, tla::Int<256>, tla::Int<256>>;
     constexpr uint32_t rowStride = Replica && first ? PayloadBytes * 2 : K;
     constexpr uint32_t scaleStride = Replica && first ? PayloadBytes : K / 32;
     auto layoutA = tla::MakeLayout<F4, Row>(HostFold ? WaveRows : Rows, rowStride);
