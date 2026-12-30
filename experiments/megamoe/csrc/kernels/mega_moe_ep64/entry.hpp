@@ -650,7 +650,8 @@ struct Router : Gateway {
         for (uint32_t e = 0; e < Experts; ++e) {
             const uint32_t count = prefixes.GetValue(e * 2);
             const auto prev = second ? wave.span(group - 1, e) : SourceSpan{};
-            const auto span = placeSpan(cursor, pair, spare, count, second, prev, !wave.independent());
+            const auto span = placeSpan(cursor, pair, spare, count, second, prev,
+                                        wave.independent() ? FuseTailRows : ShortRows);
             hist.SetValue(e, count);
             hist.SetValue(16 + e, span.row + prefixes.GetValue(e * 2 + 1));
             if (id == 0) plan.SetValue(e, span.packed());

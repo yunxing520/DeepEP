@@ -22,6 +22,7 @@ static_assert(TailStripes * RemoteHosts + LocalTail <= MaxGatherStripes);
 // W1 pairs local input with the first remote segment. The next
 // two segments can each proceed through FC1, activation and FC2 alone.
 constexpr uint32_t DownPhases = 3;
+constexpr uint32_t FuseTailRows = 48;
 // UDMA queues 0..2 serve either odd or even gather workers, one
 // producer per (peer, queue). Queue 3 is reserved for control traffic.
 constexpr uint32_t DirectGroups = 0;

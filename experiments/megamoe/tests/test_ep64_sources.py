@@ -64,7 +64,8 @@ int main(int argc, char**) {
                 const auto g = w * 2 + part;
                 for (uint32_t e = 0; e < Experts; ++e) {
                     auto prev = part ? wave.span(g-1,e) : SourceSpan{};
-                    auto span = placeSpan(row, pairs[part], spare, hits[g][e], part, prev, !wave.independent());
+                    auto span = placeSpan(row, pairs[part], spare, hits[g][e], part, prev,
+                                          wave.independent() ? FuseTailRows : ShortRows);
                     auto* ptr = reinterpret_cast<uint64_t*>(memory + WavePlans + g * 256);
                     ptr[e] = span.packed();
                     for (uint32_t i = span.row; i < span.row + span.count; ++i) {
@@ -98,7 +99,8 @@ int main(int argc, char**) {
                         }
                         for (auto q : {producer.pair, producer.otherPair}) {
                             if (q==InvalidSlot) continue;
-                            assert(phaseFor(q / MaxGroupPairs) == phase);
+                            assert(phaseFor(q / MaxGroupPairs) == phase ||
+                                   (phase == 1 && q == producer.otherPair && q / MaxGroupPairs == 3));
                             assert(q % MaxGroupPairs < pairs[q / MaxGroupPairs % 2]);
                             assert(asc_load_dev(reinterpret_cast<uint32_t*>(memory+PairReady+q*Line)) != epoch);
                             wave.publish(PairReady,q);

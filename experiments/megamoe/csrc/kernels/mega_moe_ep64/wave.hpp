@@ -99,6 +99,7 @@ struct WaveCursor {
 
     uint32_t otherPair = InvalidSlot;
     bool shortConsumed = false;
+    bool tailAvailable = false;
 
     __aicore__ inline bool next(uint32_t job, ProjectionJob& tile)
     {
@@ -115,6 +116,27 @@ struct WaveCursor {
             SourceSpan selected = current;
             uint32_t local = job - begin;
             otherPair = InvalidSlot;
+            // The last two waves share a bank. When both short spans
+            // fit a pair, execute the full tile once in the middle wave.
+            // The last-wave gather runs independently on the odd AIVs.
+            if (single && rows && rows <= PairRows && FuseTailRows) {
+                if (group == 3 || rows <= FuseTailRows) {
+                    if (group == 2 && !tailAvailable) {
+                        wave.wait(GroupReady, 3);
+                        tailAvailable = true;
+                    }
+                    partner = wave.span(group ^ 1U, expert);
+                    const auto earlier = group == 2 ? current : partner;
+                    const auto later = group == 2 ? partner : current;
+                    if (earlier.count && later.count && earlier.count <= FuseTailRows &&
+                        earlier.count + later.count <= PairRows && later.row == earlier.row + earlier.count) {
+                        join = group == 2;
+                        rows = join ? earlier.count + later.count : 0;
+                        if (First && join)
+                            otherPair = wave.pairIndex(3, later.firstPair + job % columns);
+                    }
+                }
+            }
             if constexpr (First) {
                 // Start the long experts immediately. On the second pass
                 // fold short P99 tails into their partner when they fit.

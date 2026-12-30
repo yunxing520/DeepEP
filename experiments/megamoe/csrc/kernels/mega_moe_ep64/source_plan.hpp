@@ -46,7 +46,7 @@ static_assert(WaveRows < 65536 && MaxGroupPairs < 65536);
 // A mismatched second group always fits in the remaining compact tail.
 constexpr uint32_t SpareRows = WaveRows - Rows - 16 * Experts;
 EP64_INLINE SourceSpan placeSpan(uint32_t& cursor, uint32_t& pair, uint32_t& spare, uint32_t count,
-                                 bool second, SourceSpan previous, bool shareTile = true)
+                                 bool second, SourceSpan previous, uint32_t compactRows = ShortRows)
 {
     uint32_t row = cursor;
     uint32_t capacity = alignRows(count, 16);
@@ -68,7 +68,7 @@ EP64_INLINE SourceSpan placeSpan(uint32_t& cursor, uint32_t& pair, uint32_t& spa
     } else {
         // Two short spans can share one FC1 invocation, including an
         // unaligned internal boundary. Every independent tile starts at M16.
-        const bool compact = shareTile && previous.count <= ShortRows && previous.count + count <= PairRows;
+        const bool compact = previous.count <= compactRows && previous.count + count <= PairRows;
         const uint32_t append = previous.row + (compact ? previous.count : alignRows(previous.count, 16));
         if (append + count <= previous.end()) row = append;
         else cursor += alignRows(count, 16);
