@@ -133,10 +133,33 @@ int main(int argc, char**) {
             assert(tx.dst==HostInbox+first*PacketBytes && tx.commit==rx.wait);
             assert(tx.bytes==length*PacketBytes);
             uint32_t cost[MaxStripeTokens+1] = {};
+            uint32_t packets[MaxStripeTokens+1] = {};
             for (uint32_t i=0; i<length; ++i) {
                 uint32_t n;
                 std::cin >> n;
                 cost[i+1] = cost[i]+foldCost(n);
+                packets[i+1] = packets[i] + (n != 0);
+            }
+            std::array<bool, ReturnWindows> seen{};
+            for (uint32_t reader=0; reader<Vectors/Stripes; ++reader) {
+                const auto begin = reader * length / (Vectors/Stripes);
+                const auto end = (reader+1) * length / (Vectors/Stripes);
+                for (uint32_t t=begin; t<end; ++t)
+                    seen.at(t / ReturnRows) = true;
+            }
+            for (uint32_t start=0; start<length; start+=ReturnRows) {
+                const auto window = start / ReturnRows;
+                assert(seen.at(window));
+                const auto end = std::min(start+ReturnRows, length);
+                const auto rows = packets[end] - packets[start];
+                const auto send = transfer(true,0,3,stripe,batch,rows,window,packets[start]);
+                const auto read = transfer(true,3,0,stripe,batch,0,window);
+                assert(send.commit == read.wait && send.commit < LocalFlags);
+                assert(send.commit == tx.commit + window * Hosts * Stripes * Line);
+                assert(send.src == tx.src + packets[start] * PacketBytes);
+                assert(send.dst == tx.dst + packets[start] * PacketBytes);
+                assert(send.bytes == rows * PacketBytes);
+                assert(send.dst + send.bytes <= tx.dst + tx.bytes);
             }
             const auto request = transfer(false, 0, 3, stripe, batch, 0);
             assert(request.src == Inputs + first * TokenBytes && request.bytes == length * TokenBytes);

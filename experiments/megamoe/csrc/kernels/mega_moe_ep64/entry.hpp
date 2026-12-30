@@ -680,7 +680,7 @@ struct Router : Gateway {
         auto own = ub<uint32_t>(4096, MaxStripeTokens * TopK);
         auto slots = ub<uint32_t>(8192, MaxStripeTokens);
         auto receive = ub<uint32_t>(8704, MaxStripeTokens);
-        auto cuts = ub<uint32_t>(9216, 16);
+        auto cuts = ub<uint32_t>(9216, CutEntries);
         auto* meta = base + Inputs + first * TokenBytes;
         DataCopy(ids, gm<uint32_t>(meta + source * InputBytes), width * TopK);
         if (group) DataCopy(own, gm<uint32_t>(meta + host() * InputBytes), width * TopK);
@@ -699,16 +699,17 @@ struct Router : Gateway {
             packets += hits != 0;
             incoming += remote;
             cost[t + 1] = cost[t] + foldCost(hits);
+            if ((t + 1) % ReturnRows == 0 || t + 1 == width)
+                cuts.SetValue(16 + t / ReturnRows, packets);
         }
         const auto workers = task.workers;
         for (uint32_t i = 0; i <= workers; ++i)
             cuts.SetValue(i, splitStripe(cost, width, workers, i));
-        cuts.SetValue(15, packets);
         const uint32_t slot = task.slice.slot();
         fence<HardEvent::S_MTE3>();
         DataCopy(gm<uint32_t>(base + WaveSlots + address), slots, width);
         DataCopy(gm<uint32_t>(base + WaveReceive + address), receive, width);
-        DataCopy(gm<uint32_t>(base + WaveCuts + slot * 64), cuts, 16);
+        DataCopy(gm<uint32_t>(base + WaveCuts + slot * CutEntries * 4), cuts, CutEntries);
         fence<HardEvent::MTE3_S>();
         Wave{base, epoch, group / 2}.publish(PlanReady, slot);
 #ifdef DEEPEP_EP64_CORE_TRACE
@@ -737,15 +738,14 @@ struct Router : Gateway {
         const auto slot = task.slice.slot();
         const Wave wave{base, epoch, group / 2};
         wave.wait(PlanReady, slot);
-        auto cuts = ub<uint32_t>(12544, 16);
+        auto cuts = ub<uint32_t>(12544, CutEntries);
         auto slots = ub<uint32_t>(10240, MaxStripeTokens);
         fence<HardEvent::S_MTE2>();
-        DataCopy(cuts, gm<uint32_t>(base + WaveCuts + slot * 64), 16);
+        DataCopy(cuts, gm<uint32_t>(base + WaveCuts + slot * CutEntries * 4), CutEntries);
         DataCopy(slots, gm<uint32_t>(base + WaveSlots + (source * MaxBatch + firstToken) * 4), width);
         fence<HardEvent::MTE2_S>();
         const uint32_t begin = firstToken + cuts.GetValue(part);
         const uint32_t end = firstToken + cuts.GetValue(part + 1);
-        const uint32_t packets = cuts.GetValue(15);
         const uint32_t rowBase = WaveDown + wave.index * WaveRows * H * 2;
         uint64_t peers[Lanes];
         for (uint32_t i = 0; i < Lanes; ++i)
@@ -846,17 +846,37 @@ struct Router : Gateway {
         wave.publish(FoldReady, startFlag + part);
         if (part != 0) return;
         const auto workers = task.workers;
-        for (uint32_t i = 1; i < workers; ++i)
-            wave.wait(FoldReady, startFlag + i);
         if (group) {
-            // A source may publish the next input once all of its returns
-            // arrive. The last stripe also covers lanes with zero local hits.
-            if (stripe == FirstStripes - 1 || stripe == Stripes - 1)
-                for (uint32_t i = 0; i < Lanes; ++i)
-                    wave.wait(DownReady, wave.index * Lanes + i);
-            trace.event(100 + 2 * group);
-            queue(task.slice).exchange<true>(packets);
+            // Producers own ordered, disjoint token ranges. Submit a prefix
+            // as soon as its final producer is done, even for zero packets.
+            const auto owner = queue(task.slice);
+            uint32_t producer = 1, sent = 0;
+            for (uint32_t start = 0; start < width; start += ReturnRows) {
+                const uint32_t window = start / ReturnRows;
+                const bool last = start + ReturnRows >= width;
+                while (producer < workers && (last || cuts.GetValue(producer) < start + ReturnRows)) {
+                    wave.wait(FoldReady, startFlag + producer);
+                    ++producer;
+                }
+                // A source can reuse its inputs after the final commit.
+                // Cover readers with zero hits on this stripe as well.
+                if (last && (stripe == FirstStripes - 1 || stripe == Stripes - 1))
+                    for (uint32_t i = 0; i < Lanes; ++i)
+                        wave.wait(DownReady, wave.index * Lanes + i);
+                if (!window) trace.event(100 + 2 * group);
+                const uint32_t limit = cuts.GetValue(16 + window);
+                trace.event(48 + window);
+                owner.exchange<true>(limit - sent, window, sent);
+#ifdef DEEPEP_EP64_CORE_TRACE
+                trace.event(32 + window);
+                trace.counter(40 + window, limit - sent);
+#endif
+                sent = limit;
+            }
             trace.event(101 + 2 * group);
+        } else {
+            for (uint32_t i = 1; i < workers; ++i)
+                wave.wait(FoldReady, startFlag + i);
         }
         wave.publish(StripeReady, slot);
     }
@@ -895,13 +915,20 @@ struct Router : Gateway {
         const uint32_t stripe = worker % Stripes;
         const uint32_t firstToken = stripeBegin(batch, stripe);
         const uint32_t width = stripeBegin(batch, stripe + 1) - firstToken;
+        constexpr uint32_t readers = Vectors / Stripes;
+        const uint32_t begin = (worker / Stripes) * width / readers;
+        const uint32_t end = (worker / Stripes + 1) * width / readers;
+        const uint32_t firstWindow = begin / ReturnRows;
         wave.wait(StripeReady, stripe);
         for (uint32_t g = 1; g < Hosts; ++g) {
             const auto peer = sourceHost(host(), g);
             wave.wait(PlanReady, g * Stripes + stripe);
-            const auto packet = transfer(true, host(), peer, stripe, batch, 0);
-            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
-                           epoch, peer * Lanes + lane());
+            for (uint32_t window = firstWindow; window <= (end - 1) / ReturnRows; ++window) {
+                const auto packet = transfer(true, host(), peer, stripe, batch, 0, window);
+                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
+                               epoch, peer * Lanes + lane());
+                trace.event(115 + (window - firstWindow) * RemoteHosts + g - 1);
+            }
             trace.event(110 + g);
         }
         trace.mark(21);
@@ -913,7 +940,7 @@ struct Router : Gateway {
         fence<HardEvent::MTE2_S>();
         auto packets = ub<uint8_t>(32768, Hosts * PacketBytes);
         auto result = ub<bfloat16_t>(65536, H);
-        for (uint32_t t = worker / Stripes; t < width; t += Vectors / Stripes) {
+        for (uint32_t t = begin; t < end; ++t) {
             uint16_t present = 0;
             for (uint32_t h = 0; h < Hosts; ++h) {
                 const uint32_t slot = slots.GetValue(h * width + t);
@@ -1077,6 +1104,8 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
         trace.mark(2);
 #ifdef DEEPEP_EP64_CORE_TRACE
         trace.counter(30, epoch);
+        trace.counter(98, ReturnRows);
+        trace.counter(99, batch);
 #endif
         if (router.worker % 2 == 0) {
             asc_sync_intra_arrive(PIPE_MTE3, LaunchCredit);

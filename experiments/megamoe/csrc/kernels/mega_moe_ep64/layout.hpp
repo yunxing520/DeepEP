@@ -28,6 +28,12 @@ constexpr bool HostFold = false;
 #endif
 constexpr uint32_t Experts = Replica ? 11 : 10;
 constexpr uint32_t MaxBatch = 512, MaxSlots = MaxBatch * TopK;
+constexpr uint32_t MaxStripeTokens = MaxBatch / Stripes;
+constexpr uint32_t ReturnRows = 16;
+constexpr uint32_t ReturnWindows = MaxStripeTokens / ReturnRows;
+constexpr uint32_t CutEntries = 16 + 8;
+static_assert(ReturnRows == 8 || ReturnRows == 16 || ReturnRows == MaxStripeTokens);
+static_assert(ReturnWindows <= CutEntries - 16);
 // Before compaction a slot can receive at most one hit per source token.
 // After compaction allow up to twice the mean rank load, including M16 padding.
 constexpr uint32_t Pitch = Replica ? MaxBatch : 416;
@@ -140,7 +146,7 @@ constexpr InputSlice inputSlice(uint32_t bytes, uint32_t worker, uint32_t worker
 // Control lines are never reset. Dispatch and return each have their own generation.
 constexpr uint32_t Sequence = 0;
 constexpr uint32_t NetworkFlags = 512;
-constexpr uint32_t LocalFlags = NetworkFlags + 2 * Hosts * Stripes * 512;
+constexpr uint32_t LocalFlags = NetworkFlags + (HostFold ? 1 + ReturnWindows : 2) * Hosts * Stripes * Line;
 constexpr uint32_t ReturnFlags = LocalFlags + Lanes * Line;
 constexpr uint32_t Histogram = ReturnFlags + World * Line;
 constexpr uint32_t Inputs = Histogram + World * 64;
@@ -176,7 +182,7 @@ constexpr uint32_t WaveHist = WaveReceive + Hosts * MaxBatch * 4;
 constexpr uint32_t WaveCounts = WaveHist + Hosts * Cubes * 64;
 constexpr uint32_t WavePlans = WaveCounts + Hosts * 64;
 constexpr uint32_t WaveCuts = WavePlans + Hosts * 256;
-constexpr uint32_t WaveFlags = (WaveCuts + Hosts * Stripes * 64 + Line - 1) / Line * Line;
+constexpr uint32_t WaveFlags = (WaveCuts + Hosts * Stripes * CutEntries * 4 + Line - 1) / Line * Line;
 constexpr uint32_t MaxGroupPairs = (Rows / PairRows + Experts) * PairColumns;
 constexpr uint32_t InputReady = WaveFlags;
 constexpr uint32_t HistogramReady = InputReady + Hosts * Lanes * Line;
@@ -220,7 +226,6 @@ constexpr uint32_t stripeBegin(uint32_t batch, uint32_t stripe)
     return stripe * (batch / Stripes);
 }
 
-constexpr uint32_t MaxStripeTokens = MaxBatch / Stripes;
 static_assert((448 / Stripes * TokenBytes) % Line == 0);
 static_assert((MaxStripeTokens * TokenBytes) % Line == 0);
 
@@ -234,13 +239,13 @@ struct Transfer {
 __aicore__
 #endif
 constexpr Transfer transfer(bool returning, uint32_t host, uint32_t remote, uint32_t stripe, uint32_t batch,
-                            uint32_t packets)
+                            uint32_t packets, uint32_t window = 0, uint32_t packetStart = 0)
 {
     const uint32_t group = activeStripes(batch) * Line;
     const uint32_t inputChunk = (batch * TokenBytes + group - 1) / group * Line;
     if (HostFold && returning) {
-        const uint32_t first = stripeBegin(batch, stripe);
-        const uint32_t flags = NetworkFlags + (Hosts * Stripes + stripe) * Line;
+        const uint32_t first = stripeBegin(batch, stripe) + packetStart;
+        const uint32_t flags = NetworkFlags + ((window + 1) * Hosts * Stripes + stripe) * Line;
         return {HostSend + (remote * MaxBatch + first) * PacketBytes,
                 HostInbox + (host * MaxBatch + first) * PacketBytes, packets * PacketBytes,
                 flags + host * Stripes * Line, flags + remote * Stripes * Line};

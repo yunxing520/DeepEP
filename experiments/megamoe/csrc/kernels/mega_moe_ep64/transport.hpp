@@ -143,7 +143,7 @@ struct Gateway {
     // A rank is the gateway for its device index on each of the other three
     // hosts. One AIV owns a (peer, QP) pair through PUT, commit and CQ drain.
     template<bool Return>
-    __aicore__ inline void exchange(uint32_t packets = 0) const
+    __aicore__ inline void exchange(uint32_t packets = 0, uint32_t window = 0, uint32_t packetStart = 0) const
     {
         const uint32_t remote = worker / Stripes;
         if (remote >= Hosts || remote == host()) return;
@@ -151,7 +151,7 @@ struct Gateway {
         if (stripe >= activeStripes(batch)) return;
         if (Return && stripe * stripeTokens(batch) >= batch) return;
 
-        const auto packet = transfer(Return, host(), remote, stripe, batch, packets);
+        const auto packet = transfer(Return, host(), remote, stripe, batch, packets, window, packetStart);
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
         RocePutBytes(base + packet.dst, base + packet.src, packet.bytes, peer, scratch, stripe + 1);
         RocePublishCommit(base + packet.commit, base + Sequence, peer, scratch, stripe + 1);

@@ -199,7 +199,7 @@ function show(name) {
         const title = document.createElement('h2');
         title.textContent = '回传进度 · ' + milestones.join(' / ') + ' µs';
         el('progress').append(title);
-        for (const [key, label] of [['global', '全局'], ['busiest', '最忙主机 ' + progress.busiest]]) {
+        for (const [key, label] of [['global', '全局'], ['busiest', '最忙主机 ' + progress.busiest_host]]) {
             const summary = document.createElement('p');
             summary.textContent = label + '　提交 ' + percentages(progress[key].put_ns)
                 + '　接收端已观察 ' + percentages(progress[key].receive_ns);

@@ -55,10 +55,12 @@ def load_case(folder, boundaries):
                 rows.append((vectors[:, :, boundaries] - archive['release'][:, None, None]) / archive['rate'])
                 total = vectors[:, :, 18:21]
                 if boundaries in (SOURCE_BOUNDARIES, COOPERATIVE_BOUNDARIES):
-                    # AIV0 owns G0 and both activation passes. AIV1
-                    # owns G1..G3 and may have a pack timestamp at 24.
+                    # AIV0 handles local rows and, with sliced inputs, the
+                    # last remote group. Only activation rows count as work here.
                     total = np.zeros_like(vectors[:, :, :3])
-                    total[:, 0::2, 0] = vectors[:, 0::2, 24] + vectors[:, 0::2, 27]
+                    total[:, 0::2, 0] = vectors[:, 0::2, 24]
+                    if vectors[0, 0, 30]:
+                        total[:, 0::2, 0] += vectors[:, 0::2, 27]
                     total[:, 1::2, 0] = vectors[:, 1::2, 25:28].sum(-1)
                     total[:, 0::2, 1:] = vectors[:, 0::2, 28:30] + vectors[:, 0::2, 156:158]
                 elif boundaries in (WAVE_BOUNDARIES, EARLY_BOUNDARIES):
@@ -178,7 +180,13 @@ def core_events(row, cube, host_fold, states):
                     prefix = f'分段 {group} '
                     if row[100 + group * 2]:
                         until(100 + group * 2, '归并与等待其他生产者', 'fold')
-                        until(101 + group * 2, '提交回传 PUT', 'transfer')
+                        if row[32] and not activation:
+                            for window in range(8):
+                                if not row[32 + window]:
+                                    break
+                                until(48 + window, f'等待回传块 {window}', 'wait')
+                                until(32 + window, f'提交回传块 {window}', 'transfer')
+                        until(101 + group * 2, '回传 PUT 提交完成', 'transfer')
                     until(slot, '归并与发布', 'fold')
                 prefix = ''
                 until(16, '本机归并', 'fold')
@@ -339,6 +347,9 @@ def sliced_transfers(stamps, times, rank):
     """Join sender and receiver by absolute peer and QP, without comparing device clocks."""
     host, lane = divmod(rank, 16)
     transfers = []
+    rows = int(stamps[0, 98])
+    stripe_width = int(stamps[0, 99]) // 8
+    windows = (stripe_width + rows - 1) // rows if rows else 1
     for owner in range(24):
         worker = 2 * owner + 1
         stripe, peer = divmod(owner, 3)
@@ -350,22 +361,47 @@ def sliced_transfers(stamps, times, rank):
             raise ValueError(f'Expected one return from rank {rank} worker {worker}')
         group = groups[0]
         planner = worker - int(group == 3)
-        transfers.append(dict(epoch=int(stamps[worker, 30]), rank=rank, worker=worker,
-                              peer=source_rank, segment=group, stripe=stripe, qp=stripe + 1,
-                              input_put_ns=int(row[97]), return_bytes=int(stamps[planner, 124 + group]) * 4160,
-                              encoded_ns=int(row[228 + 2 * group]), put_ns=int(row[229 + 2 * group]),
-                              cq_ns=int(row[242])))
+        total = int(stamps[planner, 124 + group])
+        counts = stamps[worker, 168:168 + windows] if rows else [total]
+        if sum(counts) != total:
+            raise ValueError(f'Packet count mismatch on rank {rank}, stripe {stripe}, peer {source_rank}')
+        for window, count in enumerate(counts):
+            transfers.append(dict(epoch=int(stamps[worker, 30]), rank=rank, worker=worker,
+                                  peer=source_rank, segment=group, stripe=stripe, qp=stripe + 1,
+                                  window=window, input_put_ns=int(row[97]), return_bytes=int(count) * 4160,
+                                  encoded_ns=int(row[176 + window] if rows else row[228 + 2 * group]),
+                                  put_ns=int(row[160 + window] if rows else row[229 + 2 * group]),
+                                  cq_ns=int(row[242])))
     return transfers
+
+
+def observed_returns(stamps, times):
+    """Earliest receiver observation per stripe, token window and relative source."""
+    rows = int(stamps[0, 98])
+    if not rows:
+        return times[:56, 239:242].reshape(7, 8, 1, 3).min(0).astype(int).tolist()
+    width = int(stamps[0, 99]) // 8
+    observed = np.full((8, (width + rows - 1) // rows, 3), np.inf)
+    for reader in range(7):
+        first = (reader * width // 7) // rows
+        last = ((reader + 1) * width // 7 - 1) // rows
+        for window in range(first, last + 1):
+            index = 243 + 3 * (window - first)
+            stamps_ns = times[reader * 8:(reader + 1) * 8, index:index + 3]
+            observed[:, window] = np.minimum(stamps_ns, observed[:, window])
+    if not np.isfinite(observed).all() or (observed <= 0).any():
+        raise ValueError('Missing ordered return commit')
+    return observed.astype(int).tolist()
 
 
 def transfer_progress(transfers, arrivals):
     for item in transfers:
         other, lane = divmod(item['peer'], 16)
         relative = (item['rank'] // 16 - other) % 4
-        item['receive_ns'] = arrivals[other * 16 + lane][item['stripe']][relative - 1]
+        item['receive_ns'] = arrivals[other * 16 + lane][item['stripe']][item['window']][relative - 1]
     by_host = [sum(t['return_bytes'] for t in transfers if t['rank'] // 16 == h) for h in range(4)]
     busiest = int(np.argmax(by_host))
-    report = dict(bytes_by_host=by_host, busiest=busiest)
+    report = dict(bytes_by_host=by_host, busiest_host=busiest)
     for key, items in [('global', transfers), ('busiest', [t for t in transfers if t['rank'] // 16 == busiest])]:
         total = sum(t['return_bytes'] for t in items)
         report[key] = {}
@@ -400,7 +436,7 @@ def core_sample(folder, sample, host_fold):
                 transfers.extend(sliced_transfers(stamps, rows, rank))
                 # Multiple AIVs decode the same stripe. Use the first observation
                 # of the ordered commit, which can lag the actual arrival.
-                arrivals.append(rows[:56, 239:242].reshape(7, 8, 3).min(0).astype(int).tolist())
+                arrivals.append(observed_returns(stamps, rows))
             tracks = [core_events(row, i >= 56, host_fold, states) for i, row in enumerate(rows)]
             ranks.append(tracks[56:] + tracks[:56])
     result = dict(states=list(states), ranks=ranks, replay=replay, call=call + reports['discarded_per_replay'])
