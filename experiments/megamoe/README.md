@@ -321,7 +321,7 @@ launch=(python -m torch.distributed.run --nnodes=4 --nproc-per-node=16 --node-ra
     --cache-library bench/build/libspot_cache_flush.so --calls 53 --replays 6
 ```
 
-按接收方的相对主机编号分成 G0–G3，G0 为本机。打包后 AIV1 先提交对端首波所需的 G1 输入，本机收到 G1 并发出就绪通知后再提交对端的 G3 输入。AIV0 收集 G0 后提交对端的 G2 输入，再使用两块 M112 的 UB 接收 FIX 输出，执行 SwiGLU、BF16 舍入和 H256 旋转量化。AIV1 依次收集 G1–G3。FC1 优先启动长块，首组至多 48 行的专家可与第二组拼成一个 M112 块。FC2 按 G0/G1 和 G2/G3 两波读取对应的 Hidden 数据与比例。各分片按命中行数分工，完成后由所属 QP 直接提交。
+按接收方的相对主机编号分成 G0–G3，G0 为本机。打包后 AIV1 先提交对端首波所需的 G1 输入，本机收到 G1 并发出就绪通知后再提交对端的 G3 输入。AIV0 收集 G0 后提交对端的 G2 输入，再使用两块 M112 的 UB 接收 FIX 输出，执行 SwiGLU、BF16 舍入和 H256 旋转量化。AIV1 依次收集 G1–G3。FC1 优先启动长块，首组至多 48 行的专家可与第二组拼成一个 M112 块。FC2 按 G0/G1 和 G2/G3 两波读取对应的 Hidden 数据与比例。第一波 FC2 完成后，28 个 AIV1 归并 G1，同时 AIV0 处理第二波激活。AIV0 发布第二波 FC2 就绪通知后，两组共 56 个 AIV 协作处理 G2、G3，最后归并本机 G0，覆盖已提交的跨机回传。每个分片按命中行数与量化开销分工，由原 QP 所属的 AIV 提交。
 
 `balanced_448/performance.json` 与 `p99_448/performance.json` 分别给出两种路由的 `p50_us` 和 `p99_us`。同时检查各自 `accuracy.json` 中 64 卡的计数与精度。排查阶段耗时时另起一个输出目录，加 `--trace` 运行相同参数。
 

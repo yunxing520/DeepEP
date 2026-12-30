@@ -654,15 +654,15 @@ struct Router : Gateway {
             incoming += remote;
             cost[t + 1] = cost[t] + foldCost(hits);
         }
-        const auto workers = stripeWorkers(stripe);
+        const auto workers = stripeWorkers(stripe, group);
         for (uint32_t i = 0; i <= workers; ++i)
             cuts.SetValue(i, splitStripe(cost, width, workers, i));
-        cuts.SetValue(7, packets);
+        cuts.SetValue(15, packets);
         const uint32_t slot = group * Stripes + stripe;
         fence<HardEvent::S_MTE3>();
         DataCopy(gm<uint32_t>(base + WaveSlots + address), slots, width);
         DataCopy(gm<uint32_t>(base + WaveReceive + address), receive, width);
-        DataCopy(gm<uint32_t>(base + WaveCuts + slot * 64), cuts, 8);
+        DataCopy(gm<uint32_t>(base + WaveCuts + slot * 64), cuts, 16);
         fence<HardEvent::MTE3_S>();
         Wave{base, epoch, group / 2}.publish(PlanReady, slot);
 #ifdef DEEPEP_EP64_CORE_TRACE
@@ -671,7 +671,7 @@ struct Router : Gateway {
     }
 
     // Each gateway can consume expert rows once all columns of this wave
-    // are visible on the participating lanes. AIV1 handles the handshake.
+    // are visible on the participating lanes. AIV1 signals W1, AIV0 W2.
     __aicore__ inline void announceDown(uint32_t index) const
     {
         if (worker / 2 >= Lanes) return;
@@ -682,22 +682,23 @@ struct Router : Gateway {
 
     __aicore__ inline void foldSource(uint32_t group) const
     {
-        const uint32_t id = worker / 2, stripe = id % Stripes, part = id / Stripes;
+        const uint32_t stripe = worker / 2 % Stripes;
+        const uint32_t part = foldPart(worker, group);
         const uint32_t firstToken = stripeBegin(batch, stripe);
         const uint32_t width = stripeBegin(batch, stripe + 1) - firstToken;
         const uint32_t source = sourceHost(host(), group);
         const uint32_t slot = group * Stripes + stripe;
         const Wave wave{base, epoch, group / 2};
         wave.wait(PlanReady, slot);
-        auto cuts = ub<uint32_t>(12544, 8);
+        auto cuts = ub<uint32_t>(12544, 16);
         auto slots = ub<uint32_t>(10240, MaxStripeTokens);
         fence<HardEvent::S_MTE2>();
-        DataCopy(cuts, gm<uint32_t>(base + WaveCuts + slot * 64), 8);
+        DataCopy(cuts, gm<uint32_t>(base + WaveCuts + slot * 64), 16);
         DataCopy(slots, gm<uint32_t>(base + WaveSlots + (source * MaxBatch + firstToken) * 4), width);
         fence<HardEvent::MTE2_S>();
         const uint32_t begin = firstToken + cuts.GetValue(part);
         const uint32_t end = firstToken + cuts.GetValue(part + 1);
-        const uint32_t packets = cuts.GetValue(7);
+        const uint32_t packets = cuts.GetValue(15);
         const uint32_t rowBase = WaveDown + wave.index * WaveRows * H * 2;
         uint64_t peers[Lanes];
         for (uint32_t i = 0; i < Lanes; ++i)
@@ -793,10 +794,12 @@ struct Router : Gateway {
             }
             fence<HardEvent::MTE3_S>();
         }
-        wave.publish(FoldReady, group * Cubes + id);
+        const uint32_t startFlag = slot * MaxFoldParts;
+        wave.publish(FoldReady, startFlag + part);
         if (part != 0) return;
-        for (uint32_t i = 1; i < stripeWorkers(stripe); ++i)
-            wave.wait(FoldReady, group * Cubes + stripeWorker(stripe, i));
+        const auto workers = stripeWorkers(stripe, group);
+        for (uint32_t i = 1; i < workers; ++i)
+            wave.wait(FoldReady, startFlag + i);
         if (group) {
             // A source may publish the next input once all of its returns
             // arrive. The last stripe also covers lanes with zero local hits.
@@ -1036,9 +1039,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.trace = trace.nextWave();
             router.activate(clamp, nullptr, {base, epoch, 1});
             router.trace.mark(19);
-            router.foldSource(0);
-            router.trace.mark(20);
-            router.foldSource(2);
+            router.announceDown(1);
         } else {
             for (uint32_t g = 1; g < Hosts; ++g) {
                 router.gatherSource(g);
@@ -1049,10 +1050,14 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.trace = trace.nextWave();
             router.trace.mark(19);
             router.foldSource(1);
-            router.trace.mark(20);
-            router.announceDown(1);
-            router.foldSource(3);
         }
+        router.trace.mark(20);
+        // Let G2 drain during G3, then cover the last PUTs with local work.
+        router.foldSource(2);
+        router.trace.event(24);
+        router.foldSource(3);
+        router.trace.event(25);
+        router.foldSource(0);
         router.trace.mark(16);
         router.finishSources(output, counts);
 #endif

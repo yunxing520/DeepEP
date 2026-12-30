@@ -28,6 +28,10 @@ EARLY_BOUNDARIES = [0, 1, 2, 3, 4, 5, 8, 10, 12, 43, 47, 138, 140, 171, 175, 144
 # Source grouping has independent AIV0/AIV1 work. A frontier spans
 # the last completion of the two roles, including their overlap.
 SOURCE_BOUNDARIES = [0, 1, 2, 19, 147, 148, 144, 149, 150, 151]
+COOPERATIVE_BOUNDARIES = [0, 1, 2, 19, 147, 148, 152, 153, 144, 149, 150, 151]
+COOPERATIVE_LABELS = ['Pack', 'First PUT', 'FC1 W1 + gather', 'FC1 W2 + FC2 W1',
+                      'Fold G1 + FC2 W2', 'Fold G2', 'Fold G3', 'Fold G0', 'Stripe wait',
+                      'Final fold', 'CQ + readers']
 SOURCE_LABELS = ['Pack', 'Input submit', 'FC1 W1 + gather', 'FC1 W2 + FC2 W1',
                  'Fold G0/G1', 'Fold G2/G3', 'Stripe wait', 'Final fold', 'CQ + readers']
 SOURCE_COLORS = [COLORS[i] for i in (0, 1, 6, 7, 8, 9, 10, 11, 12)]
@@ -50,7 +54,7 @@ def load_case(folder, boundaries):
                     raise ValueError(f'Missing AIV timestamps on rank {rank}')
                 rows.append((vectors[:, :, boundaries] - archive['release'][:, None, None]) / archive['rate'])
                 total = vectors[:, :, 18:21]
-                if boundaries == SOURCE_BOUNDARIES:
+                if boundaries in (SOURCE_BOUNDARIES, COOPERATIVE_BOUNDARIES):
                     # AIV0 owns G0 and both activation passes. AIV1
                     # owns G1..G3 and may have a pack timestamp at 24.
                     total = np.zeros_like(vectors[:, :, :3])
@@ -135,8 +139,14 @@ def core_events(row, cube, host_fold, states):
                 if not index:
                     row = row[128:]
             prefix = ''
-            until(20, 'G0 本地归并' if activation else 'G1 归并与提交', 'fold')
-            until(16, 'G2 归并与提交' if activation else 'G3 就绪与归并提交', 'fold')
+            if row[24]:
+                until(20, '等待 W2 FC2 与本机通知' if activation else 'G1 归并与提交', 'wait' if activation else 'fold')
+                until(24, 'G2 归并与提交', 'fold')
+                until(25, 'G3 归并与提交', 'fold')
+                until(16, 'G0 本地归并', 'fold')
+            else:
+                until(20, 'G0 本地归并' if activation else 'G1 归并与提交', 'fold')
+                until(16, 'G2 归并与提交' if activation else 'G3 就绪与归并提交', 'fold')
             until(21, '等待本分片回传', 'wait')
             until(22, '最终归并', 'fold')
             until(23, 'CQ 回收与读者确认', 'wait')
@@ -306,6 +316,7 @@ def draw(folder, pdf, timelines, labels, host_fold):
     with np.load(folder / 'trace/rank_0/0.npz') as archive:
         waves = host_fold and archive['cycles'].shape[-1] == 256
         grouped = waves and bool(archive['cycles'][0, 0, 31])
+        cooperative = grouped and bool(archive['cycles'][0, 0, 152])
         early = waves and bool(archive['cycles'][0, 0, 47])
         interleaved = waves and bool(archive['cycles'][0, 0, 100])
         local_with_fc2 = waves and bool(archive['cycles'][0, 0, 167])
@@ -325,6 +336,9 @@ def draw(folder, pdf, timelines, labels, host_fold):
         colors = COLORS[:6] + COLORS[6:10] * 2 + COLORS[-3:]
     if grouped:
         boundaries, labels, colors = SOURCE_BOUNDARIES, SOURCE_LABELS, SOURCE_COLORS
+    if cooperative:
+        boundaries, labels = COOPERATIVE_BOUNDARIES, COOPERATIVE_LABELS
+        colors = SOURCE_COLORS[:5] + [COLORS[9], '#8f5e99', '#c38745'] + SOURCE_COLORS[-3:]
     stamps, counters, durations = load_case(folder, boundaries)
     frontier = stamps.max(axis=(1, 2))
     elapsed = frontier[:, -1]

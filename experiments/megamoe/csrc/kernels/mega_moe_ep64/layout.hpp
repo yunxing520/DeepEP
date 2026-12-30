@@ -5,6 +5,8 @@
 namespace MegaMoeImpl::EP64 {
 constexpr uint32_t Hosts = 4, Lanes = 16, World = Hosts * Lanes;
 constexpr uint32_t Cubes = 28, Vectors = Cubes * 2, Stripes = 8;
+constexpr uint32_t MaxFoldParts = 2 * ((Cubes + Stripes - 1) / Stripes);
+static_assert(MaxFoldParts + 1 < 16);  // One 64-byte cut table includes the packet count.
 constexpr uint32_t H = 4096, I = 1536, TopK = 8;
 #ifdef DEEPEP_EP64_REPLICA
 constexpr bool Replica = true;
@@ -178,7 +180,7 @@ constexpr uint32_t CubeReady = PairReady + Hosts * MaxGroupPairs * Line;
 constexpr uint32_t DownReady = CubeReady + 2 * Cubes * Line;
 constexpr uint32_t PlanReady = DownReady + 2 * Lanes * Line;
 constexpr uint32_t FoldReady = PlanReady + Hosts * Stripes * Line;
-constexpr uint32_t StripeReady = FoldReady + Hosts * Cubes * Line;
+constexpr uint32_t StripeReady = FoldReady + Hosts * Stripes * MaxFoldParts * Line;
 constexpr uint32_t WaveEnd = StripeReady + Hosts * Stripes * Line;
 static_assert(!HostFold || WaveEnd <= ReplicaWorkspaceBytes - 2 * World * Line);
 static_assert(Hosts * Stripes <= Vectors && Lanes <= Vectors);
@@ -201,8 +203,8 @@ constexpr LocalRoute localRoute(uint32_t rank, uint32_t source)
             ReturnFlags + (qp * Lanes + rank % Lanes) * Line, ReturnFlags + source * Line};
 }
 
-// Four stripes have four producers and four have three. Match their
-// token windows to producer counts, with 8-token boundaries for DMA.
+// Four stripes have four pairs and four have three. Match their token
+// windows to pair counts, with 8-token boundaries for DMA.
 #ifdef __NPU_DEVICE__
 __aicore__
 #endif

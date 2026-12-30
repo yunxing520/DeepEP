@@ -91,14 +91,18 @@ EP64_INLINE constexpr uint32_t tileStart(uint32_t rows, uint32_t parts, uint32_t
     return index == parts ? rows : ((rows + 15) / 16 * index / parts) * 16;
 }
 
-EP64_INLINE constexpr uint32_t stripeWorkers(uint32_t stripe)
+EP64_INLINE constexpr uint32_t stripeWorkers(uint32_t stripe, uint32_t group)
 {
-    return (Cubes + Stripes - 1 - stripe) / Stripes;
+    const uint32_t pairs = (Cubes + Stripes - 1 - stripe) / Stripes;
+    return group == 1 ? pairs : 2 * pairs;
 }
 
-EP64_INLINE constexpr uint32_t stripeWorker(uint32_t stripe, uint32_t index)
+// G1 runs on AIV1 while AIV0 finishes W2 activation. Both AIVs then
+// contribute, with the original (peer, stripe) QP owner always in part 0.
+EP64_INLINE constexpr uint32_t foldPart(uint32_t worker, uint32_t group)
 {
-    return stripe + index * Stripes;
+    const uint32_t pair = worker / 2 / Stripes;
+    return group == 1 ? pair : 2 * pair + ((worker ^ group) & 1);
 }
 
 // A token is indivisible. Include the INT8 encode cost as well as the

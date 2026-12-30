@@ -128,16 +128,27 @@ int main() {
                 std::cin >> n;
                 cost[i+1] = cost[i]+foldCost(n);
             }
-            auto workers = stripeWorkers(stripe);
-            uint32_t start = 0;
-            for (uint32_t i=0; i<workers; ++i) {
-                assert(stripeWorker(stripe,i)<Cubes);
-                auto end = splitStripe(cost,length,workers,i+1);
-                assert(end>=start && end<=length);
-                assert(cost[end]-cost[start] <= (cost[length]+workers-1)/workers+TopK+2);
-                start=end;
+            for (uint32_t group = 0; group < Hosts; ++group) {
+                const auto workers = stripeWorkers(stripe, group);
+                assert(workers <= MaxFoldParts);
+                std::array<bool, MaxFoldParts> assigned{};
+                for (uint32_t worker = 0; worker < Vectors; ++worker) {
+                    if (worker / 2 % Stripes != stripe || (group == 1 && worker % 2 == 0)) continue;
+                    const auto part = foldPart(worker, group);
+                    assert(part < workers && !assigned[part]);
+                    if (part == 0) assert(worker == 2 * stripe + group % 2);
+                    assigned[part] = true;
+                }
+                uint32_t start = 0;
+                for (uint32_t i = 0; i < workers; ++i) {
+                    assert(assigned[i]);
+                    auto end = splitStripe(cost, length, workers, i + 1);
+                    assert(end >= start && end <= length);
+                    assert(cost[end]-cost[start] <= (cost[length]+workers-1)/workers+TopK+2);
+                    start = end;
+                }
+                assert(start == length);
             }
-            assert(start==length);
         }
     }
 }
