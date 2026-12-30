@@ -13,6 +13,11 @@ constexpr uint32_t TailStripes = Stripes - FirstStripes - MiddleStripes;
 // W1 pairs local input with the first remote segment. The next
 // two segments can each proceed through FC1, activation and FC2 alone.
 constexpr uint32_t DownPhases = 3;
+// UDMA queues 0..2 serve either odd or even gather workers, one
+// producer per (peer, queue). Queue 3 is reserved for control traffic.
+constexpr uint32_t DirectGroups = 8;
+static_assert((DirectGroups & ~6U) == 0 || (DirectGroups & ~9U) == 0);
+static_assert(Cubes <= 2 * Lanes);
 static_assert(DownPhases == 2 || DownPhases == 3);
 constexpr uint32_t MaxFoldParts = 2 * ((Cubes + 2 * RemoteHosts - 1) / (2 * RemoteHosts));
 static_assert(FirstStripes >= 1 && FirstStripes <= 4);

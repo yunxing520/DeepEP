@@ -529,6 +529,13 @@ struct Router : Gateway {
         const uint32_t total = segment.count * Lanes * width;
         const uint32_t first = id * total / Cubes;
         const uint32_t length = (id + 1) * total / Cubes - first;
+        const uint32_t laneRows = segment.count * width;
+        const uint32_t firstLane = first / laneRows;
+        const uint32_t lastLane = (first + length - 1) / laneRows;
+        // A peer's input spans fewer than two worker widths. At most
+        // three adjacent workers can touch it, giving each a unique QP.
+        const uint32_t qp = id % 3;
+        const bool direct = ((DirectGroups >> group) & 1U) && firstLane != lane() && lastLane != lane();
         const uint32_t event = 3 + group * 4;
         const uint32_t detail = 100 + group * 5;
         if (group && id < segment.count) {
@@ -560,6 +567,7 @@ struct Router : Gateway {
         auto stage = ub<uint8_t>(67584, 2 * chunk * PayloadBytes);
         static_assert(67584 + 2 * chunk * PayloadBytes <= 248 * 1024);
         uint64_t inputs[maxPieces] = {}, maps[maxPieces] = {};
+        uint32_t lanes[maxPieces];
         uint32_t spans[maxPieces + 1] = {}, segments = 0;
         uint64_t markers[maxPieces], addresses[maxPieces];
         // Keep the prefix order deterministic when the NICs deliver
@@ -576,7 +584,9 @@ struct Router : Gateway {
             auto* ptr = peerBase(peer);
             const uint32_t token = stripeBegin(batch, slice.stripe);
             auto* input = ptr + Inputs + source * InputBytes + token * TokenBytes;
-            inputs[segments] = reinterpret_cast<uint64_t>(input + width * RouteBytes + t * PayloadBytes);
+            auto* payload = input + width * RouteBytes + t * PayloadBytes;
+            lanes[segments] = peer % Lanes;
+            inputs[segments] = direct ? static_cast<uint64_t>(payload - ptr) : reinterpret_cast<uint64_t>(payload);
             maps[segments] = reinterpret_cast<uint64_t>(ptr + WaveMap +
                 (source * Lanes + lane()) * MetadataStride + (token + t) * TopK * 4);
             addresses[segments] = reinterpret_cast<uint64_t>(input + t * TopK * 4);
@@ -623,7 +633,7 @@ struct Router : Gateway {
         // Source addresses are already known. Hide the first row reads
         // behind the other workers' scans and the expert prefix calculation.
         uint32_t piece = 0;
-        fetchRows(stage, hits, n < chunk ? n : chunk, inputs, spans, piece);
+        if (!direct) fetchRows(stage, hits, n < chunk ? n : chunk, inputs, spans, piece);
         for (uint32_t i = 0; i < Cubes; ++i) wave.wait(HistogramReady, group * Cubes + i);
         fence<HardEvent::S_MTE2>();
         trace.event(detail + 3);
@@ -655,39 +665,61 @@ struct Router : Gateway {
             }
         }
         trace.event(event + 2);
-        auto* dest = base + WaveInput + wave.bank() * WaveRows * PayloadBytes;
-        // MTE2 reads the next chunk while MTE3 scatters the previous
-        // one. Neighboring TopK hits for a token share a single peer read.
-        for (uint32_t slot = 0; slot < 2; ++slot) SetFlag<HardEvent::MTE3_MTE2>(slot);
-        for (uint32_t start = 0; start < n; start += chunk) {
-            const auto slot = (start / chunk) % 2;
-            const uint32_t count = n - start < chunk ? n - start : chunk;
-            WaitFlag<HardEvent::MTE3_MTE2>(slot);
-            if (start) fetchRows(stage[slot * chunk * PayloadBytes], hits[start], count, inputs, spans, piece);
-            for (uint32_t i = 0; i < count; ++i) {
-                const uint32_t j = hits.GetValue(start + i);
+        const uint32_t destination = WaveInput + wave.bank() * WaveRows * PayloadBytes;
+        if (direct) {
+            // Place complete MXFP4 rows at their expert offsets without
+            // staging the payload in UB. The DMA runs during map writeback.
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t j = hits.GetValue(i);
+                const uint32_t token = j / TopK;
                 const uint32_t e = ids.GetValue(j) % Experts;
                 const uint32_t row = hist.GetValue(16 + e);
                 hist.SetValue(16 + e, row + 1);
                 index.SetValue(j, row);
+                while (token >= spans[piece + 1]) ++piece;
+                const uint32_t offset = inputs[piece] + (token - spans[piece]) * PayloadBytes;
+                fetch(localRoute(rank, qp * Lanes + lanes[piece]), destination + row * PayloadBytes,
+                      offset, PayloadBytes);
             }
-            fence<HardEvent::MTE2_MTE3>();
-            uint32_t inputRow = 0;
-            uint32_t previous = InvalidSlot;
-            for (uint32_t i = 0; i < count; ++i) {
-                const uint32_t j = hits.GetValue(start + i);
-                const uint32_t row = index.GetValue(j);
-                if (j / TopK != previous) inputRow = slot * chunk + i;
-                previous = j / TopK;
-                DataCopy(gm<uint8_t>(dest + row * PayloadBytes), stage[inputRow * PayloadBytes], PayloadBytes);
+        } else {
+            auto* dest = base + destination;
+            // MTE2 reads the next chunk while MTE3 scatters the previous
+            // one. Neighboring TopK hits for a token share a single peer read.
+            for (uint32_t slot = 0; slot < 2; ++slot) SetFlag<HardEvent::MTE3_MTE2>(slot);
+            for (uint32_t start = 0; start < n; start += chunk) {
+                const auto slot = (start / chunk) % 2;
+                const uint32_t count = n - start < chunk ? n - start : chunk;
+                WaitFlag<HardEvent::MTE3_MTE2>(slot);
+                if (start) fetchRows(stage[slot * chunk * PayloadBytes], hits[start], count, inputs, spans, piece);
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t j = hits.GetValue(start + i);
+                    const uint32_t e = ids.GetValue(j) % Experts;
+                    const uint32_t row = hist.GetValue(16 + e);
+                    hist.SetValue(16 + e, row + 1);
+                    index.SetValue(j, row);
+                }
+                fence<HardEvent::MTE2_MTE3>();
+                uint32_t inputRow = 0;
+                uint32_t previous = InvalidSlot;
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t j = hits.GetValue(start + i);
+                    const uint32_t row = index.GetValue(j);
+                    if (j / TopK != previous) inputRow = slot * chunk + i;
+                    previous = j / TopK;
+                    DataCopy(gm<uint8_t>(dest + row * PayloadBytes), stage[inputRow * PayloadBytes], PayloadBytes);
+                }
+                SetFlag<HardEvent::MTE3_MTE2>(slot);
             }
-            SetFlag<HardEvent::MTE3_MTE2>(slot);
+            for (uint32_t slot = 0; slot < 2; ++slot) WaitFlag<HardEvent::MTE3_MTE2>(slot);
         }
-        for (uint32_t slot = 0; slot < 2; ++slot) WaitFlag<HardEvent::MTE3_MTE2>(slot);
         fence<HardEvent::S_MTE3>();
         for (uint32_t i = 0; i < segments; ++i) {
             DataCopy(gm<uint32_t>(reinterpret_cast<GM_ADDR>(maps[i])), index[spans[i] * TopK],
                      (spans[i + 1] - spans[i]) * TopK);
+        }
+        if (direct) {
+            for (uint32_t target = firstLane; target <= lastLane; ++target)
+                drain(localRoute(rank, qp * Lanes + target));
         }
         fence<HardEvent::MTE3_S>();
         trace.event(detail + 4);
@@ -761,7 +793,7 @@ struct Router : Gateway {
         const Wave wave{base, epoch, phase};
         for (uint32_t g = 0; g < Hosts; ++g)
             if (phaseFor(g) == phase) wave.wait(GroupReady, g);
-        announce(MapReady, phase, phase);
+        announce(MapReady, phase, 3);
     }
 
     static constexpr uint32_t chunkRows = 12;
