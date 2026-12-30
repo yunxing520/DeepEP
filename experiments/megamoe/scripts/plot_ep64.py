@@ -15,11 +15,11 @@ from matplotlib.patches import Patch
 # At each boundary use the last participating core on the last rank. The
 # difference between adjacent boundaries is the exposed wall time, so overlap
 # between the cube and vector work is counted once.
-BOUNDARIES = [0, 1, 2, 3, 4, 5, 8, 10, 12, 13, 14, 16, 17]
+BOUNDARIES = [0, 1, 2, 3, 4, 5, 8, 10, 12, 13, 14, 16, 21, 17]
 LABELS = ['Pack', 'RoCE out', 'Local ready', 'Route scan', 'Histogram', 'GET',
-          'FC1 + SwiGLU', 'FC2 + plan', 'INT8 fold + PUT', 'Local wait', 'RoCE back', 'Final fold']
+          'FC1 + SwiGLU', 'FC2 + plan', 'INT8 fold + PUT', 'Local wait', 'RoCE back', 'Final fold', 'CQ drain']
 COLORS = ['#b9cfd6', '#156aa3', '#69aecb', '#138774', '#78c6a7', '#155d55',
-          '#ea8a28', '#ffcd74', '#865dab', '#c2a6d8', '#283c70', '#ba4b61']
+          '#ea8a28', '#ffcd74', '#865dab', '#c2a6d8', '#283c70', '#ba4b61', '#716552']
 
 
 def load_case(folder):
@@ -30,6 +30,9 @@ def load_case(folder):
         for replay in range(len(reports['replay'])):
             with np.load(folder / 'trace' / f'rank_{rank}' / f'{replay}.npz') as archive:
                 vectors = archive['cycles'][:, :56]
+                # Earlier traces grouped completion waits into the final fold.
+                if not vectors[:, :, 21].any():
+                    vectors[:, :, 21] = vectors[:, :, 17]
                 if (vectors[:, :, BOUNDARIES] <= 0).any():
                     raise ValueError(f'Missing AIV timestamps on rank {rank}')
                 rows.append((vectors[:, :, BOUNDARIES] - archive['release'][:, None, None]) / archive['rate'])
@@ -53,7 +56,7 @@ def draw(folder, pdf):
     fig, axes = plt.subplots(2, 1, figsize=(13, 8), gridspec_kw={'height_ratios': [1, 3]})
     title = folder.name.replace('p99_', 'P99 routing   /   BS ').replace('balanced_', 'Balanced   /   BS ')
     fig.suptitle(f'EP64    {title}', x=.075, y=.965, ha='left', fontsize=19, weight='bold')
-    fig.legend([Patch(color=c) for c in COLORS], LABELS, loc='upper left', ncol=6,
+    fig.legend([Patch(color=c) for c in COLORS], LABELS, loc='upper left', ncol=7,
                frameon=False, bbox_to_anchor=(.067, .924), fontsize=10)
     ax = axes[0]
     for y, index in enumerate([tail, typical]):

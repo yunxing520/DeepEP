@@ -400,7 +400,7 @@ struct Router : Gateway {
         auto coeff = ub<float>(WeightsUB, MaxSlots);
         auto sum = ub<float>(8192, H + 64);
         auto value = ub<bfloat16_t>(32768, TopK * H);
-        auto packet = ub<uint8_t>(98304, PacketBytes);
+        auto packet = ub<uint8_t>(98304, TopK * PacketBytes);
         auto* payload = reinterpret_cast<__ubuf__ int8_t*>(packet.GetPhyAddr());
         auto* acc = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
         uint32_t i = 0;
@@ -443,21 +443,19 @@ struct Router : Gateway {
             fence<HardEvent::S_MTE2>();
             DataCopy(order, gm<uint32_t>(base + FoldPlan + t * TopK * 4), TopK);
             fence<HardEvent::MTE2_S>();
-            Duplicate(sum, 0.0f, H);
-            PipeBarrier<PIPE_V>();
+            uint16_t packets = 0;
             for (uint32_t j = 0; j < TopK; ++j) {
                 const uint32_t key = order.GetValue(j);
                 if (key == InvalidSlot) break;
                 const uint32_t ownerHost = (key >> SlotBits) / Lanes;
                 const uint32_t slot = ownerHost * MaxSlots + key % MaxSlots;
                 const uint32_t start = ownerHost == host() ? Returned : Inbox;
-                DataCopy(packet, gm<uint8_t>(base + start + slot * PacketBytes), PacketBytes);
-                fence<HardEvent::MTE2_V>();
-                asc_vf_call<decodeAdd>(payload, acc);
-                fence<HardEvent::V_MTE2>();
-                PipeBarrier<PIPE_V>();
+                DataCopy(packet[j * PacketBytes], gm<uint8_t>(base + start + slot * PacketBytes), PacketBytes);
+                ++packets;
             }
-            Cast(value, sum, RoundMode::CAST_RINT, H);
+            fence<HardEvent::MTE2_V>();
+            asc_vf_call<decodeFold>(payload, packets, reinterpret_cast<__ubuf__ bfloat16_t*>(value.GetPhyAddr()));
+            fence<HardEvent::V_MTE2>();
             fence<HardEvent::V_MTE3>();
             DataCopy(gm<bfloat16_t>(output + t * H * 2), value, H);
             fence<HardEvent::MTE3_V>();
@@ -520,6 +518,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
     trace.mark(12);
 #ifdef __DAV_C310_VEC__
     router.combine(output, packetCount);
+    trace.mark(21);
     if constexpr (Replica) router.retire();
 #endif
     PipeBarrier<PIPE_ALL>();

@@ -194,22 +194,28 @@ __simd_vf__ inline void encode(__ubuf__ float* sum, __ubuf__ int8_t* packet)
     }
 }
 
-__simd_vf__ inline void decodeAdd(__ubuf__ int8_t* packet, __ubuf__ float* sum)
+// Accumulate in ascending owner order in registers and round once to BF16.
+__simd_vf__ inline void decodeFold(__ubuf__ int8_t* packets, uint16_t count, __ubuf__ bfloat16_t* output)
 {
     using namespace AscendC::Reg;
     auto mask = CreateMask<float, MaskPattern::ALL>();
     RegTensor<float> scale, value, acc;
-    LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, reinterpret_cast<__ubuf__ float*>(packet + H));
     for (uint16_t i = 0; i < H / 64; ++i) {
-        RegTensor<int32_t> q;
-        LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(reinterpret_cast<RegTensor<int8_t>&>(q), packet + i * 64);
-        ShiftLefts(q, q, static_cast<int16_t>(24), mask);
-        ShiftRights(q, q, static_cast<int16_t>(24), mask);
-        Cast<float, int32_t, ExpandInt>(value, q, mask);
-        LoadAlign(acc, sum + i * 64);
-        Mul(value, value, scale, mask);
-        Add(acc, acc, value, mask);
-        StoreAlign(sum + i * 64, acc, mask);
+        Duplicate(acc, 0.f);
+        for (uint16_t j = 0; j < count; ++j) {
+            auto* packet = packets + j * PacketBytes;
+            RegTensor<int32_t> q;
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, reinterpret_cast<__ubuf__ float*>(packet + H));
+            LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(reinterpret_cast<RegTensor<int8_t>&>(q), packet + i * 64);
+            ShiftLefts(q, q, static_cast<int16_t>(24), mask);
+            ShiftRights(q, q, static_cast<int16_t>(24), mask);
+            Cast<float, int32_t, ExpandInt>(value, q, mask);
+            Mul(value, value, scale, mask);
+            Add(acc, acc, value, mask);
+        }
+        RegTensor<bfloat16_t> result;
+        Cast<bfloat16_t, float, Activation::CAST_FP32_TO_BF16>(result, acc, mask);
+        StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(output + i * 64, result, mask);
     }
 }
 }  // namespace MegaMoeImpl::EP64
