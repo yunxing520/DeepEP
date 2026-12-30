@@ -24,6 +24,7 @@ COLORS = ['#b9cfd6', '#156aa3', '#69aecb', '#138774', '#78c6a7', '#155d55',
 
 # W2 input GET overlaps W1 FC2, and W1 RoCE return overlaps W2 compute.
 WAVE_BOUNDARIES = [0, 1, 2, 3, 4, 5, 8, 10, 12, 43, 138, 140, 171, 144, 149, 145]
+EARLY_BOUNDARIES = [0, 1, 2, 3, 4, 5, 8, 10, 12, 43, 47, 138, 140, 171, 175, 144, 149, 145]
 WAVE_LABELS = LABELS[:6] + ['FC1 W1', 'FC2 + GET W2', 'Fold W1', 'FC1 W2', 'FC2 W2', 'Fold W2'] + LABELS[-3:]
 WAVE_COLORS = COLORS[:6] + COLORS[6:9] * 2 + COLORS[-3:]
 
@@ -43,7 +44,7 @@ def load_case(folder, boundaries):
                     raise ValueError(f'Missing AIV timestamps on rank {rank}')
                 rows.append((vectors[:, :, boundaries] - archive['release'][:, None, None]) / archive['rate'])
                 total = vectors[:, :, 18:21]
-                if boundaries == WAVE_BOUNDARIES:
+                if boundaries in (WAVE_BOUNDARIES, EARLY_BOUNDARIES):
                     total = total + vectors[:, :, 146:149]
                 totals.append(total)
         stamps.append(np.concatenate(rows))
@@ -146,6 +147,8 @@ def core_events(row, cube, host_fold, states):
             until(34, '拉取 BF16 与主机聚合', 'fold')
             until(14, '等待本机聚合', 'sync')
             until(43, '提交 RoCE 回传', 'transfer')
+            if row[47]:
+                until(47, '回传期间本机聚合', 'fold')
     prefix = ""
     if not cube:
         if waves:
@@ -192,10 +195,17 @@ def core_sample(folder, sample, host_fold):
 def draw(folder, pdf, timelines, labels, host_fold):
     with np.load(folder / 'trace/rank_0/0.npz') as archive:
         waves = host_fold and archive['cycles'].shape[-1] == 256
+        early = waves and bool(archive['cycles'][0, 0, 47])
+    boundaries, colors = BOUNDARIES, COLORS
     if waves:
-        labels = WAVE_LABELS
-    colors = WAVE_COLORS if waves else COLORS
-    stamps, counters, durations = load_case(folder, WAVE_BOUNDARIES if waves else BOUNDARIES)
+        boundaries, labels, colors = WAVE_BOUNDARIES, WAVE_LABELS, WAVE_COLORS
+    if early:
+        boundaries = EARLY_BOUNDARIES
+        labels = ['Pack', 'Input W1', 'Ready', 'Route', 'Counts', 'GET W1', 'FC1 W1', 'FC2 + GET W2',
+                  'Remote W1', 'Local W1', 'FC1 W2', 'FC2 W2', 'Remote W2', 'Local W2',
+                  'RoCE wait', 'Final fold', 'CQ drain']
+        colors = COLORS[:6] + COLORS[6:10] * 2 + COLORS[-3:]
+    stamps, counters, durations = load_case(folder, boundaries)
     frontier = stamps.max(axis=(1, 2))
     elapsed = frontier[:, -1]
     # Choose a single measured invocation. Independent per-rank medians
@@ -211,7 +221,7 @@ def draw(folder, pdf, timelines, labels, host_fold):
     fig, axes = plt.subplots(2, 1, figsize=(13, 8), gridspec_kw={'height_ratios': [1, 3]})
     title = folder.name.replace('p99_', 'P99 routing   /   BS ').replace('balanced_', 'Balanced   /   BS ')
     fig.suptitle(f'EP64    {title}', x=.075, y=.965, ha='left', fontsize=19, weight='bold')
-    fig.legend([Patch(color=c) for c in colors], labels, loc='upper left', ncol=8 if waves else 7,
+    fig.legend([Patch(color=c) for c in colors], labels, loc='upper left', ncol=9 if early else 8 if waves else 7,
                frameon=False, bbox_to_anchor=(.067, .924), fontsize=10)
     ax = axes[0]
     for start, value, color in zip(frontier[typical], stages[typical], colors):

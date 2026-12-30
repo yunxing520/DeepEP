@@ -536,7 +536,18 @@ struct Router : Gateway {
         auto rows = ub<bfloat16_t>(49152, 24 * H);
         auto* acc = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
         auto* payload = reinterpret_cast<__ubuf__ int8_t*>(packet.GetPhyAddr());
-        for (uint32_t source = 0; source < Hosts; ++source) {
+        // Send the remote results as soon as they are complete, keeping
+        // the local host last to overlap its gather with the RoCE tail.
+        for (uint32_t part = 1; part <= Hosts; ++part) {
+            const uint32_t source = (host() + part) % Hosts;
+            if (part == Hosts) {
+                PipeBarrier<PIPE_ALL>();
+                trace.event(34);
+                SyncAll<true>();
+                trace.mark(14);
+                exchange<true>(0, wave);
+                trace.event(43);
+            }
             auto* meta = base + Inputs + source * InputBytes + wave * half * TokenBytes + half * PayloadBytes;
             fence<HardEvent::S_MTE2>();
             DataCopy(ids, gm<uint32_t>(meta + first * TopK * 4), entries);
@@ -584,11 +595,7 @@ struct Router : Gateway {
             }
         }
         PipeBarrier<PIPE_ALL>();
-        trace.event(34);
-        SyncAll<true>();
-        trace.mark(14);
-        exchange<true>(0, wave);
-        trace.event(43);
+        trace.event(47);
     }
 
     __aicore__ inline void finishWaves(GM_ADDR output, GM_ADDR counts) const
