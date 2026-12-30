@@ -457,23 +457,25 @@ struct Router : Gateway {
     __aicore__ inline void sendInput(bool tail) const
     {
         const uint32_t owner = worker / 2;
-        if (owner >= RemoteHosts * Stripes) return;
-        const auto slice = remoteSlice(owner);
-        // Leave the last group off the NIC until D0 has been gathered.
-        // G2 can then use the bandwidth during the first projection. No
-        // worker waits for G2 on its way to the D0 histogram barrier.
-        if (tail != (owner >= segmentFor(3).first)) return;
-        // Grant the first token window priority without a grid barrier.
-        if (!tail && slice.stripe >= LaunchStripes) {
-            const auto source = sourceHost(host(), slice.peer);
-            const auto gate = transfer(false, host(), source, slice.stripe % LaunchStripes, batch, 0);
-            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + gate.wait), epoch, source * Lanes + lane());
+        if (owner >= RemoteHosts * InputQueues) return;
+        const auto own = remoteSlice(owner);
+        // Preserve stripe boundaries and per-stripe commits, but post
+        // successive stripes to the same ordered send queue. No dependency
+        // on the reverse direction is needed to give the first PUT priority.
+        for (uint32_t stripe = own.stripe; stripe < Stripes; stripe += InputQueues) {
+            if (tail != (stripe >= FirstStripes + MiddleStripes)) continue;
+            if (!tail && own.stripe >= LaunchStripes && own.stripe == stripe) {
+                const auto source = sourceHost(host(), own.peer);
+                const auto gate = transfer(false, host(), source, stripe % LaunchStripes, batch, 0);
+                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + gate.wait), epoch, source * Lanes + lane());
+            }
+            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + PackReady +
+                           (MetadataPackers + stripe) * Line), epoch, rank);
+            if (stripe == own.stripe) trace.event(96);
+            queue({own.peer, stripe}).exchange<false>();
+            if (stripe == own.stripe) trace.event(97);
+            trace.event(32 + stripe);
         }
-        RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + PackReady +
-                       (MetadataPackers + slice.stripe) * Line), epoch, rank);
-        trace.event(96);
-        queue(slice).exchange<false>();
-        trace.event(97);
     }
 
     __aicore__ inline void announce(uint32_t region, uint32_t slot, uint32_t qp) const
@@ -1224,6 +1226,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
         trace.mark(2);
 #ifdef DEEPEP_EP64_CORE_TRACE
         trace.counter(30, epoch);
+        if (router.worker % 2) trace.counter(40, InputQueues);
         trace.counter(98, ReturnRows);
         trace.counter(99, batch);
 #endif

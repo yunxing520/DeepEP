@@ -8,6 +8,8 @@ constexpr uint32_t Cubes = 28, Vectors = Cubes * 2, Stripes = 8;
 constexpr uint32_t RemoteHosts = Hosts - 1;
 constexpr uint32_t FirstStripes = 2;
 constexpr uint32_t LaunchStripes = 2;
+constexpr uint32_t InputQueues = 2;
+static_assert(InputQueues >= 1 && InputQueues <= Stripes);
 constexpr uint32_t MiddleStripes = (Stripes - FirstStripes + 1) / 2;
 constexpr uint32_t TailStripes = Stripes - FirstStripes - MiddleStripes;
 constexpr uint32_t LocalFirst = 4;

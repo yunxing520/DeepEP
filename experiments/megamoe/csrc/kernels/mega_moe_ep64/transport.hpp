@@ -169,8 +169,9 @@ struct Gateway {
 
         const auto packet = transfer(Return, host(), remote, stripe, batch, packets, window, packetStart);
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
-        RocePutBytes(base + packet.dst, base + packet.src, packet.bytes, peer, scratch, stripe + 1);
-        RocePublishCommit(base + packet.commit, base + Sequence, peer, scratch, stripe + 1);
+        const uint32_t qp = HostFold && !Return ? stripe % InputQueues + 1 : stripe + 1;
+        RocePutBytes(base + packet.dst, base + packet.src, packet.bytes, peer, scratch, qp);
+        RocePublishCommit(base + packet.commit, base + Sequence, peer, scratch, qp);
         if constexpr (!Replica) RoceFinishOutstanding(peer, scratch, stripe + 1);
         if constexpr (HostFold) return;
         trace.event(Return ? 33 : 25);

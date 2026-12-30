@@ -125,8 +125,18 @@ def core_events(row, cube, host_fold, states):
             if sliced and row[96] and not late_submit:
                 until(96, '等首批输入分片', 'wait')
                 until(97, '提交输入分片', 'transfer')
-            until(2, '提交输入后准备' if sliced else '提前提交 RoCE 输入', 'control' if sliced else 'transfer')
             activation = bool(row[3])
+            stream = sliced and not activation and bool(row[40])
+
+            def stream_events(limit):
+                for stripe in range(8):
+                    stamp = row[32 + stripe]
+                    if result[-1] < stamp <= limit:
+                        until(32 + stripe, f'提交输入片 {stripe}', 'transfer')
+
+            if stream:
+                stream_events(row[2])
+            until(2, '提交输入后准备' if sliced else '提前提交 RoCE 输入', 'control' if sliced else 'transfer')
 
             def gather(group):
                 nonlocal prefix
@@ -166,6 +176,8 @@ def core_events(row, cube, host_fold, states):
                 if late_submit:
                     until(96, '准备尾批输入', 'control')
                     until(97, '提交尾批输入分片', 'transfer')
+                if stream:
+                    stream_events(row[145])
                 if row_ready:
                     until(145, '首波逆映射发布', 'control')
                 gather(2)
@@ -428,6 +440,13 @@ def sliced_transfers(stamps, times, rank):
         observer = 2 * positions[group] + int(not even_reader)
         positions[group] += 1
         planner = worker - int(even_reader)
+        input_queues = int(stamps[worker, 40])
+        if input_queues:
+            sender = 2 * (stripe % input_queues * 3 + peer) + 1
+            input_put = times[sender, 32 + stripe]
+        else:
+            sender, input_queues = worker, 8
+            input_put = row[97]
         total = int(stamps[planner, 124 + group])
         counts = stamps[worker, 168:168 + windows] if rows else [total]
         if sum(counts) != total:
@@ -435,7 +454,8 @@ def sliced_transfers(stamps, times, rank):
         for window, count in enumerate(counts):
             transfers.append(dict(epoch=int(stamps[worker, 30]), rank=rank, worker=worker,
                                   peer=source_rank, segment=group, stripe=stripe, qp=stripe + 1,
-                                  window=window, input_put_ns=int(row[97]),
+                                  window=window, input_put_ns=int(input_put),
+                                  input_worker=sender, input_qp=stripe % input_queues + 1,
                                   input_observed_ns=int(times[observer, 120 + group]),
                                   return_bytes=int(count) * 4160,
                                   encoded_ns=int(row[176 + window] if rows else row[228 + 2 * group]),
