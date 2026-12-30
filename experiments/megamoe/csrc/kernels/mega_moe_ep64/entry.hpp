@@ -507,7 +507,45 @@ struct Router : Gateway {
         marks.counter(18, n);
     }
 
-    __aicore__ inline void foldWave(uint32_t wave) const
+    // Both endpoints see the same TopK list. Compute the same dense
+    // per-stripe position locally, without exchanging lengths or offsets.
+    __aicore__ inline uint32_t planWave(uint32_t wave) const
+    {
+        const uint32_t group = worker / Stripes;
+        const uint32_t stripe = worker % Stripes;
+        if (stripe / (Stripes / 2) != wave) return 0;
+        const bool incoming = group >= Hosts;
+        const uint32_t peer = incoming ? (group - Hosts + 1 + host()) % Hosts : group;
+        const uint32_t source = incoming ? host() : peer;
+        const uint32_t dest = incoming ? peer : host();
+        const uint32_t half = batch / 2;
+        const uint32_t length = stripeTokens(batch);
+        const uint32_t first = stripe * length;
+        const uint32_t start = first - wave * half;
+        const uint32_t offset = (peer * MaxBatch + first) * sizeof(uint32_t);
+        auto ids = ub<uint32_t>(8192, MaxBatch);
+        auto slots = ub<uint32_t>(12288, MaxBatch / Stripes);
+        auto* meta = base + Inputs + source * InputBytes + wave * half * TokenBytes + half * PayloadBytes;
+        DataCopy(ids, gm<uint32_t>(meta + start * TopK * 4), length * TopK);
+        fence<HardEvent::MTE2_S>();
+        uint32_t count = 0;
+        for (uint32_t t = 0; t < length; ++t) {
+            uint32_t hit = 0;
+            for (uint32_t j = 0; j < TopK; ++j)
+                hit |= ids.GetValue(t * TopK + j) - dest * Lanes * Experts < Lanes * Experts;
+            slots.SetValue(t, hit ? first + count : InvalidSlot);
+            count += hit;
+        }
+        fence<HardEvent::S_MTE3>();
+        DataCopy(gm<uint32_t>(base + (incoming ? ReceivePlan : FoldPlan) + offset), slots, length);
+        if (peer == host()) DataCopy(gm<uint32_t>(base + ReceivePlan + offset), slots, length);
+#ifdef DEEPEP_EP64_CORE_TRACE
+        if (!incoming && peer != host()) trace.counter(99, count);
+#endif
+        return count;
+    }
+
+    __aicore__ inline void foldWave(uint32_t wave, uint32_t packets) const
     {
         trace.event(36);
         SyncAll<true>();
@@ -530,6 +568,7 @@ struct Router : Gateway {
         auto ids = ub<uint32_t>(0, 128);
         auto weights = ub<float>(512, 128);
         auto map = ub<uint32_t>(1024, Lanes * 128);
+        auto slots = ub<uint32_t>(10240, MaxBatch);
         auto coeff = ub<float>(12288, 128);
         auto sum = ub<float>(16384, H + 64);
         auto packet = ub<uint8_t>(36864, PacketBytes);
@@ -545,13 +584,14 @@ struct Router : Gateway {
                 trace.event(34);
                 SyncAll<true>();
                 trace.mark(14);
-                exchange<true>(0, wave);
+                exchange<true>(packets, wave);
                 trace.event(43);
             }
             auto* meta = base + Inputs + source * InputBytes + wave * half * TokenBytes + half * PayloadBytes;
             fence<HardEvent::S_MTE2>();
             DataCopy(ids, gm<uint32_t>(meta + first * TopK * 4), entries);
             DataCopy(weights, gm<float>(meta + (half + first) * TopK * 4), entries);
+            DataCopy(slots, gm<uint32_t>(base + FoldPlan + (source * MaxBatch + wave * half) * 4), half);
             auto* maps = base + Metadata + source * Lanes * MetadataStride + (wave * half + first) * TopK * 4;
             DataCopy(map, gm<uint32_t>(maps), DataCopyParams{Lanes, static_cast<uint16_t>(entries / 8),
                      static_cast<uint16_t>(MetadataStride / 32 - entries / 8), 0});
@@ -575,17 +615,13 @@ struct Router : Gateway {
                 fence<HardEvent::S_V>();
                 for (uint32_t i = 0; i < t - start; ++i) {
                     const uint16_t offset = offsets[i], size = offsets[i + 1] - offset;
-                    if (size) {
-                        asc_vf_call<foldPeak>(reinterpret_cast<__ubuf__ bfloat16_t*>(rows.GetPhyAddr()) + offset * H,
-                                              reinterpret_cast<__ubuf__ float*>(coeff.GetPhyAddr()) + offset, size, acc);
-                        PipeBarrier<PIPE_V>();
-                        asc_vf_call<encode>(acc, payload);
-                    } else {
-                        auto zero = ub<int32_t>(36864, PacketBytes / 4);
-                        Duplicate(zero, int32_t(0), PacketBytes / 4);
-                    }
+                    if (!size) continue;
+                    asc_vf_call<foldPeak>(reinterpret_cast<__ubuf__ bfloat16_t*>(rows.GetPhyAddr()) + offset * H,
+                                          reinterpret_cast<__ubuf__ float*>(coeff.GetPhyAddr()) + offset, size, acc);
+                    PipeBarrier<PIPE_V>();
+                    asc_vf_call<encode>(acc, payload);
                     fence<HardEvent::V_MTE3>();
-                    const uint32_t slot = source * MaxBatch + wave * half + start + i;
+                    const uint32_t slot = source * MaxBatch + slots.GetValue(start + i);
                     DataCopy(gm<uint8_t>(base + HostSend + slot * PacketBytes), packet, PacketBytes);
                     fence<HardEvent::MTE3_V>();
                 }
@@ -621,16 +657,23 @@ struct Router : Gateway {
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
         trace.mark(16);
+        auto slots = ub<uint32_t>(8192, Hosts * MaxBatch);
+        DataCopy(slots, gm<uint32_t>(base + ReceivePlan), Hosts * MaxBatch);
+        fence<HardEvent::MTE2_S>();
         auto packets = ub<uint8_t>(32768, Hosts * PacketBytes);
         auto result = ub<bfloat16_t>(65536, H);
         for (uint32_t t = worker; t < batch; t += Vectors) {
+            uint16_t present = 0;
             for (uint32_t h = 0; h < Hosts; ++h) {
+                const uint32_t slot = slots.GetValue(h * MaxBatch + t);
+                if (slot == InvalidSlot) continue;
                 const uint32_t offset = h == host() ? HostSend : HostInbox;
-                auto* src = base + offset + (h * MaxBatch + t) * PacketBytes;
-                DataCopy(packets[h * PacketBytes], gm<uint8_t>(src), PacketBytes);
+                auto* src = base + offset + (h * MaxBatch + slot) * PacketBytes;
+                DataCopy(packets[present * PacketBytes], gm<uint8_t>(src), PacketBytes);
+                ++present;
             }
             fence<HardEvent::MTE2_V>();
-            asc_vf_call<decodeFold>(reinterpret_cast<__ubuf__ int8_t*>(packets.GetPhyAddr()), Hosts,
+            asc_vf_call<decodeFold>(reinterpret_cast<__ubuf__ int8_t*>(packets.GetPhyAddr()), present,
                                     reinterpret_cast<__ubuf__ bfloat16_t*>(result.GetPhyAddr()));
             fence<HardEvent::V_MTE2>();
             fence<HardEvent::V_MTE3>();
@@ -777,12 +820,13 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
                 trace.event(44);
                 router.dispatchWave(1);
             }
+            const uint32_t packets = router.planWave(wave);
 #endif
             trace.mark(11);
             rendezvous();
             trace.mark(12);
 #ifdef __DAV_C310_VEC__
-            router.foldWave(wave);
+            router.foldWave(wave, packets);
 #endif
         }
 #ifdef __DAV_C310_VEC__

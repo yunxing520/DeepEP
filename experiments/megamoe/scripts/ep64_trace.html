@@ -184,6 +184,10 @@ function show(name) {
     const limit = Math.ceil(end/50)*50;
     const stats = [['全卡耗时 P50',us(p50)+' µs'],['选中调用',us(measured)+' µs'],
                    ['样本偏差',us(Math.abs(measured-p50))+' µs'],['最晚完成卡','Rank '+ranks.findIndex(r=>r.at(-1)===end)]];
+    if (cores?.roce_return_rows) {
+        const sum = cores.roce_return_rows.reduce((a,b)=>a+b,0);
+        stats.push(['每卡平均跨机回传',us(sum/64)+' 行']);
+    }
     el('stats').innerHTML = stats.map(([label,value])=>`<div>${label}<strong>${value}</strong></div>`).join('');
     el('note').textContent = `每次取 64 卡最大耗时，在 ${samples} 个有效样本中选取最接近 P50 的第 ${sample+1} 次调用。阶段时长取相邻打点的全卡最晚时刻之差。设备计时还包含任务切换开销。`;
     el('ticks').innerHTML = Array.from({length:6},(_,i)=>`<span>${i*limit/5}</span>`).join('');

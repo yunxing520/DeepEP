@@ -135,9 +135,9 @@ def core_events(row, cube, host_fold, states):
             until(133, '下一波计数', 'route')
             until(134, '下一波 MXFP4 GET', 'transfer')
             until(135, '发布下一波行号', 'route')
-            until(11, '下一波分发收尾', 'control')
+            until(11, '分发收尾与回传规划', 'route')
         else:
-            until(11, '控制' if host_fold else '规划回传', 'control' if host_fold else 'route')
+            until(11, '规划回传', 'route')
         until(12, '等待 FC2 同步', 'sync')
         if waves and not cube:
             until(36, '准备本机同步', 'control')
@@ -179,17 +179,22 @@ def core_events(row, cube, host_fold, states):
 def core_sample(folder, sample, host_fold):
     reports = json.loads((folder / 'diagnostics.json').read_text())
     replay, call = divmod(sample, len(reports['replay'][0]['rank_max_us']))
-    states, ranks = {}, []
+    states, ranks, packets = {}, [], []
     for rank in range(64):
         with np.load(folder / 'trace' / f'rank_{rank}' / f'{replay}.npz') as archive:
             stamps = archive['cycles'][call].astype(np.int64)
             if stamps.shape[1] == 24:
                 return None
+            if host_fold and stamps.shape[1] == 256:
+                packets.append(int(stamps[:56, [99, 227]].sum()))
             release = int(archive['release'][call])
             rows = np.where(stamps, np.rint((stamps - release) * (1000 / archive['rate'])), 0)
             tracks = [core_events(row, i >= 56, host_fold, states) for i, row in enumerate(rows)]
             ranks.append(tracks[56:] + tracks[:56])
-    return dict(states=list(states), ranks=ranks, replay=replay, call=call + reports['discarded_per_replay'])
+    result = dict(states=list(states), ranks=ranks, replay=replay, call=call + reports['discarded_per_replay'])
+    if any(packets):
+        result['roce_return_rows'] = packets
+    return result
 
 
 def draw(folder, pdf, timelines, labels, host_fold):

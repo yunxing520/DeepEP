@@ -151,6 +151,8 @@ constexpr uint32_t Down = HiddenScale + Rows * I / 32;
 constexpr uint32_t Metadata = Down + Rows * H * 2;
 constexpr uint32_t MetadataStride = MaxBatch * RouteBytes;
 constexpr uint32_t FoldPlan = Metadata + World * MetadataStride;
+constexpr uint32_t ReceivePlan = FoldPlan + Hosts * MaxBatch * sizeof(uint32_t);
+static_assert(2 * Hosts * MaxBatch <= MaxSlots);
 constexpr uint32_t ReplicaWorkspaceBytes = 272U << 20;
 constexpr uint32_t WorkspaceBytes = Replica ? ReplicaWorkspaceBytes : 208U << 20;
 static_assert(FoldPlan + MaxSlots * sizeof(uint32_t) <= WorkspaceBytes);
@@ -192,7 +194,7 @@ constexpr Transfer transfer(bool returning, uint32_t host, uint32_t remote, uint
         const uint32_t first = stripe * stripeTokens(batch);
         const uint32_t flags = NetworkFlags + (Hosts * Stripes + stripe) * Line;
         return {HostSend + (remote * MaxBatch + first) * PacketBytes,
-                HostInbox + (host * MaxBatch + first) * PacketBytes, stripeTokens(batch) * PacketBytes,
+                HostInbox + (host * MaxBatch + first) * PacketBytes, packets * PacketBytes,
                 flags + host * Stripes * Line, flags + remote * Stripes * Line};
     }
     const uint32_t offset = returning ? stripe * stripeTokens(batch) * TopK * PacketBytes : stripe * inputChunk;
