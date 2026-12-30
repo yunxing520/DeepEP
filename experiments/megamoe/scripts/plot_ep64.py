@@ -144,9 +144,20 @@ def core_events(row, cube, host_fold, states):
             until(37, '等待本卡计算完成', 'sync')
             until(32, '等待同机 FC2 就绪', 'wait')
             until(13, '等待本机同步', 'sync')
-            until(34, '拉取 BF16 与主机聚合', 'fold')
-            until(14, '等待本机聚合', 'sync')
-            until(43, '提交 RoCE 回传', 'transfer')
+            if row[89]:
+                for n in range(3):
+                    slot = 89 + 3 * n
+                    until(slot, f'对端 {n+1} 双缓冲加权与量化', 'fold')
+                    until(slot + 1, f'等待对端 {n+1} 各分片', 'sync')
+                    if row[33] and row[slot + 1] <= row[33] <= row[slot + 2]:
+                        until(slot + 2, f'对端 {n+1} 提交 RoCE', 'transfer')
+                    else:
+                        until(slot + 2, '回传控制', 'control')
+                until(43, '远端提交结束', 'control')
+            else:
+                until(34, '拉取 BF16 与主机聚合', 'fold')
+                until(14, '等待本机聚合', 'sync')
+                until(43, '提交 RoCE 回传', 'transfer')
             if row[47]:
                 until(47, '回传期间本机聚合', 'fold')
     prefix = ""

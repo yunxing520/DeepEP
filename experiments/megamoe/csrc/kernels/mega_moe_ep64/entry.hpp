@@ -569,24 +569,15 @@ struct Router : Gateway {
         auto weights = ub<float>(512, 128);
         auto map = ub<uint32_t>(1024, Lanes * 128);
         auto slots = ub<uint32_t>(10240, MaxBatch);
-        auto coeff = ub<float>(12288, 128);
+        // Independent ping-pong slots for the MTE2 -> vector and vector
+        // -> MTE3 edges. Only the consumer of a reused slot has to wait.
+        constexpr uint32_t chunkRows = 12;
+        constexpr uint32_t rowOffset = 49152;
+        static_assert(rowOffset + 2 * chunkRows * H * sizeof(bfloat16_t) <= 248 * 1024);
         auto sum = ub<float>(16384, H + 64);
-        auto packet = ub<uint8_t>(36864, PacketBytes);
-        auto rows = ub<bfloat16_t>(49152, 24 * H);
         auto* acc = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
-        auto* payload = reinterpret_cast<__ubuf__ int8_t*>(packet.GetPhyAddr());
-        // Send the remote results as soon as they are complete, keeping
-        // the local host last to overlap its gather with the RoCE tail.
         for (uint32_t part = 1; part <= Hosts; ++part) {
             const uint32_t source = (host() + part) % Hosts;
-            if (part == Hosts) {
-                PipeBarrier<PIPE_ALL>();
-                trace.event(34);
-                SyncAll<true>();
-                trace.mark(14);
-                exchange<true>(packets, wave);
-                trace.event(43);
-            }
             auto* meta = base + Inputs + source * InputBytes + wave * half * TokenBytes + half * PayloadBytes;
             fence<HardEvent::S_MTE2>();
             DataCopy(ids, gm<uint32_t>(meta + first * TopK * 4), entries);
@@ -596,38 +587,75 @@ struct Router : Gateway {
             DataCopy(map, gm<uint32_t>(maps), DataCopyParams{Lanes, static_cast<uint16_t>(entries / 8),
                      static_cast<uint16_t>(MetadataStride / 32 - entries / 8), 0});
             fence<HardEvent::MTE2_S>();
+            for (uint32_t slot = 0; slot < 2; ++slot) {
+                SetFlag<HardEvent::V_S>(slot);
+                SetFlag<HardEvent::V_MTE2>(slot);
+                SetFlag<HardEvent::MTE3_V>(slot);
+            }
+            uint32_t inputSlot = 0, outputSlot = 0;
             for (uint32_t start = first; start < end;) {
+                auto rows = ub<bfloat16_t>(rowOffset + inputSlot * chunkRows * H * 2, chunkRows * H);
+                auto coeff = ub<float>(12288 + inputSlot * 64, chunkRows);
+                WaitFlag<HardEvent::V_S>(inputSlot);
+                WaitFlag<HardEvent::V_MTE2>(inputSlot);
                 uint32_t t = start, count = 0;
-                uint16_t offsets[12] = {};
-                while (t < end && count <= 24 - TopK) {
+                uint16_t offsets[1 + (MaxBatch / 2 + Vectors - 1) / Vectors] = {};
+                while (t < end && count <= chunkRows - TopK) {
                     for (uint32_t j = 0; j < TopK; ++j) {
                         const uint32_t index = (t - first) * TopK + j;
                         const uint32_t owner = ids.GetValue(index) / Experts;
                         if (owner / Lanes != host()) continue;
                         const uint32_t laneId = owner % Lanes;
                         const uint32_t row = map.GetValue(laneId * entries + index);
-                        DataCopy(rows[count * H], gm<bfloat16_t>(reinterpret_cast<GM_ADDR>(peers[laneId]) + row * H * 2), H);
+                        auto* src = reinterpret_cast<GM_ADDR>(peers[laneId]) + row * H * 2;
+                        DataCopy(rows[count * H], gm<bfloat16_t>(src), H);
                         coeff.SetValue(count++, weights.GetValue(index));
                     }
-                    offsets[++t - start] = count;
+                    ++t;
+                    offsets[t - start] = count;
                 }
                 fence<HardEvent::MTE2_V>();
                 fence<HardEvent::S_V>();
                 for (uint32_t i = 0; i < t - start; ++i) {
                     const uint16_t offset = offsets[i], size = offsets[i + 1] - offset;
                     if (!size) continue;
+                    auto packet = ub<uint8_t>(36864 + outputSlot * PacketBytes, PacketBytes);
+                    auto* payload = reinterpret_cast<__ubuf__ int8_t*>(packet.GetPhyAddr());
                     asc_vf_call<foldPeak>(reinterpret_cast<__ubuf__ bfloat16_t*>(rows.GetPhyAddr()) + offset * H,
                                           reinterpret_cast<__ubuf__ float*>(coeff.GetPhyAddr()) + offset, size, acc);
                     PipeBarrier<PIPE_V>();
+                    WaitFlag<HardEvent::MTE3_V>(outputSlot);
                     asc_vf_call<encode>(acc, payload);
                     fence<HardEvent::V_MTE3>();
                     const uint32_t slot = source * MaxBatch + slots.GetValue(start + i);
                     DataCopy(gm<uint8_t>(base + HostSend + slot * PacketBytes), packet, PacketBytes);
-                    fence<HardEvent::MTE3_V>();
+                    SetFlag<HardEvent::MTE3_V>(outputSlot);
+                    outputSlot ^= 1;
                 }
-                fence<HardEvent::V_S>();
-                fence<HardEvent::V_MTE2>();
+                SetFlag<HardEvent::V_S>(inputSlot);
+                SetFlag<HardEvent::V_MTE2>(inputSlot);
+                inputSlot ^= 1;
                 start = t;
+            }
+            for (uint32_t slot = 0; slot < 2; ++slot) {
+                WaitFlag<HardEvent::V_S>(slot);
+                WaitFlag<HardEvent::V_MTE2>(slot);
+                WaitFlag<HardEvent::MTE3_V>(slot);
+            }
+            // Each peer has a distinct HostSend region. The first transfer
+            // can run while the next peer's weighted sum is being formed.
+            if (part < Hosts) {
+                PipeBarrier<PIPE_ALL>();
+                trace.event(89 + 3 * (part - 1));
+                SyncAll<true>();
+                trace.event(90 + 3 * (part - 1));
+                if (worker / Stripes == source) exchange<true>(packets, wave);
+                trace.event(91 + 3 * (part - 1));
+            }
+            if (part == Hosts - 1) {
+                trace.event(34);
+                trace.mark(14);
+                trace.event(43);
             }
         }
         PipeBarrier<PIPE_ALL>();
