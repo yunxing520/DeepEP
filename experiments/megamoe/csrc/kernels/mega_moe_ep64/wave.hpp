@@ -22,7 +22,6 @@ struct Wave {
 #ifdef __DAV_C310_CUBE__
     __aicore__ inline void publishTile(uint32_t job, const ProjectionJob& tile) const
     {
-        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
         const uint32_t slot = index * ColumnSlots + job;
         if (job % DownColumns != DownColumns - 1) {

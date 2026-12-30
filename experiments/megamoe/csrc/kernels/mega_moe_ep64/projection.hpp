@@ -99,7 +99,8 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
     auto a = tensor<F4>(x, layoutA);
     auto sa = tensor<Scale>(sx, scaleA);
     ProjectionCursor<first, M> cursor{reinterpret_cast<__gm__ uint32_t*>(counts), batch, {wave}};
-    ProjectionJob block;
+    ProjectionJob block, previous{};
+    uint32_t pending = InvalidSlot;
     for (uint32_t job = AscendC::GetBlockIdx(); cursor.next(job, block); job += Cubes) {
         auto b = tensor<F4>(w + block.expert * N * K / 2, layoutB);
         auto sb = tensor<Scale>(sw + block.expert * N * K / 32, scaleB);
@@ -121,11 +122,27 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
                 auto c = tensor<bfloat16_t>(y, tla::MakeLayout<bfloat16_t, Row>(HostFold ? WaveRows : Rows, N));
                 auto tc = GetTile(c, tla::MakeCoord(block.row, col), tla::MakeShape(block.count, Rotation));
                 mm(ta, tb, tc, shape, tsa, tsb);
-                if constexpr (HostFold) wave.publishTile(job, block);
+                if constexpr (HostFold) {
+                    // Enqueue the next MMAD and store before collecting
+                    // the previous tile. FIX_S is private to this queue.
+                    if (pending != InvalidSlot) {
+                        wave.publishTile(pending, previous);
+                        trace.tileEvent(96 + pending / Cubes);
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+                    previous = block;
+                    pending = job;
+                }
             }
         }
         if constexpr (first) trace.tileEvent(pairTraceSlot(job / Cubes) + 2);
-        else trace.tileEvent((HostFold ? 96 : 100) + job / Cubes);
+        else if constexpr (!HostFold) trace.tileEvent(100 + job / Cubes);
+    }
+    if constexpr (!first && HostFold) {
+        if (pending != InvalidSlot) {
+            wave.publishTile(pending, previous);
+            trace.tileEvent(96 + pending / Cubes);
+        }
     }
     if constexpr (first) {
         trace.event(HostFold ? (wave.index == 2 ? 13 : 9) : 35);
