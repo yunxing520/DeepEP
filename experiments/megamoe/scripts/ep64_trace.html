@@ -194,6 +194,10 @@ function show(name) {
     const progress = cores?.progress;
     el('progress').replaceChildren();
     if (progress) {
+        const input = document.createElement('p');
+        input.textContent = '接收端最后观察到输入提交的时刻　' + progress.last_input_observed_ns
+            .map((ns, i) => `分段 ${i + 1}  ${us(ns / 1000)} µs`).join('　');
+        el('progress').append(input);
         const milestones = [375, 425, 450, 475, 500];
         const percentages = cells => milestones.map(t => (100 * cells[t]).toFixed(1) + '%').join(' / ');
         const title = document.createElement('h2');
@@ -217,7 +221,7 @@ function show(name) {
     }
     el('front').innerHTML = bar(frontier,'全局');
     el('key').innerHTML = labels.map((label,i)=>`<span><i style="background:${colors[i]}"></i>${label}　<b>${us(frontier[i+1]-frontier[i])}</b></span>`).join('');
-    el('ranks').innerHTML = ranks.map((row,i)=> (i%16===0?`<div class="group">主机 ${i/16+1}</div>`:'') + bar(row, i)).join('');
+    el('ranks').innerHTML = ranks.map((row,i)=> (i%16===0?`<div class="group">主机 ${i/16}</div>`:'') + bar(row, i)).join('');
 }
 for (const name of Object.keys(data.cases)) {
     const [route, bs, choice] = name.split('_');

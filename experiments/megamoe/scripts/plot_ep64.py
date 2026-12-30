@@ -368,6 +368,7 @@ def sliced_transfers(stamps, times, rank):
     rows = int(stamps[0, 98])
     stripe_width = int(stamps[0, 99]) // 8
     windows = (stripe_width + rows - 1) // rows if rows else 1
+    positions = [0] * 4
     for owner in range(24):
         worker = 2 * owner + 1
         stripe, peer = divmod(owner, 3)
@@ -378,6 +379,10 @@ def sliced_transfers(stamps, times, rank):
         if len(groups) != 1:
             raise ValueError(f'Expected one return from rank {rank} worker {worker}')
         group = groups[0]
+        # The gather observer on this rank handles the opposite direction
+        # of this QP. Its event includes any earlier commit checks.
+        observer = 2 * positions[group] + int(group != 3)
+        positions[group] += 1
         planner = worker - int(group == 3)
         total = int(stamps[planner, 124 + group])
         counts = stamps[worker, 168:168 + windows] if rows else [total]
@@ -386,7 +391,9 @@ def sliced_transfers(stamps, times, rank):
         for window, count in enumerate(counts):
             transfers.append(dict(epoch=int(stamps[worker, 30]), rank=rank, worker=worker,
                                   peer=source_rank, segment=group, stripe=stripe, qp=stripe + 1,
-                                  window=window, input_put_ns=int(row[97]), return_bytes=int(count) * 4160,
+                                  window=window, input_put_ns=int(row[97]),
+                                  input_observed_ns=int(times[observer, 120 + group]),
+                                  return_bytes=int(count) * 4160,
                                   encoded_ns=int(row[176 + window] if rows else row[228 + 2 * group]),
                                   put_ns=int(row[160 + window] if rows else row[229 + 2 * group]),
                                   cq_ns=int(row[242])))
@@ -413,13 +420,19 @@ def observed_returns(stamps, times):
 
 
 def transfer_progress(transfers, arrivals):
+    posts = {(t['rank'], t['peer'], t['stripe']): t['input_put_ns'] for t in transfers if not t['window']}
     for item in transfers:
         other, lane = divmod(item['peer'], 16)
         relative = (item['rank'] // 16 - other) % 4
+        item['peer_input_put_ns'] = posts[item['peer'], item['rank'], item['stripe']]
         item['receive_ns'] = arrivals[other * 16 + lane][item['stripe']][item['window']][relative - 1]
     by_host = [sum(t['return_bytes'] for t in transfers if t['rank'] // 16 == h) for h in range(4)]
     busiest = int(np.argmax(by_host))
     report = dict(bytes_by_host=by_host, busiest_host=busiest)
+    report['last_input_observed_ns'] = [
+        max(t['input_observed_ns'] for t in transfers if t['segment'] == group)
+        for group in (1, 2, 3)
+    ]
     for key, items in [('global', transfers), ('busiest', [t for t in transfers if t['rank'] // 16 == busiest])]:
         total = sum(t['return_bytes'] for t in items)
         report[key] = {}
