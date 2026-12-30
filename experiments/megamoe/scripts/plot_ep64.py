@@ -119,7 +119,7 @@ def core_events(row, cube, host_fold, states):
                 row = row[128:]
         until(38, '准备计算', 'control')
         until(8, '等待 Dispatch 完成', 'sync')
-        for slot in range(48, 99, 3):
+        for slot in (*range(48, 99, 3), 125):
             if not row[slot]:
                 break
             until(slot, 'FC1 计算与发射' if cube else '激活准备', 'fc1' if cube else 'control')

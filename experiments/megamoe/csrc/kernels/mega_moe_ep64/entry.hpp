@@ -355,7 +355,7 @@ struct Router : Gateway {
     {
         const uint32_t subBlock = worker % 2;
         const uint32_t empty = subBlock * SecondAiv | PairEmpty;
-        auto src = ub<bfloat16_t>(PairUB, PairRows * PairStride);
+        if (HostFold && subBlock) return;
         auto hidden = ub<bfloat16_t>(8192, QuantRows * Rotation);
         Activation::GatedActivationTileContext<bfloat16_t> tile{};
         tile.output = reinterpret_cast<__ubuf__ bfloat16_t*>(hidden.GetPhyAddr());
@@ -363,19 +363,19 @@ struct Router : Gateway {
         tile.outputRowStrideElements = Rotation;
         tile.fullVectorLoopCount = Rotation / 64;
         asc_sync_intra_arrive(PIPE_MTE3, empty);
-        // Both subblocks must release the initial mailbox. Only AIV0
-        // consumes FC1 tiles when AIV1 works on the other wave.
-        if (HostFold && subBlock) return;
+        if constexpr (HostFold) asc_sync_intra_arrive(PIPE_MTE3, PairEmpty + 1);
         constexpr uint32_t workers = HostFold ? Cubes : Vectors;
         ProjectionCursor<true, PairRows> cursor{reinterpret_cast<__gm__ uint32_t*>(counts), batch};
         ProjectionJob block;
         uint64_t active = 0, rows = 0;
         for (uint32_t job = worker / 2 + subBlock * Cubes; cursor.next(job, block); job += workers) {
-            trace.event(48 + 3 * (job / workers));
-            asc_sync_intra_wait(PIPE_MTE2, PairFull);
+            trace.event(pairTraceSlot(job / workers));
+            const uint32_t slot = HostFold ? (job / workers) % 2 : 0;
+            auto src = ub<bfloat16_t>(PairUB + slot * PairBytes, PairRows * PairStride);
+            asc_sync_intra_wait(PIPE_MTE2, PairFull + slot);
 #ifdef DEEPEP_EP64_CORE_TRACE
             fence<HardEvent::MTE2_S>();
-            trace.event(49 + 3 * (job / workers));
+            trace.event(pairTraceSlot(job / workers) + 1);
 #endif
             fence<HardEvent::MTE2_V>();
 #ifdef DEEPEP_EP64_TRACE
@@ -390,7 +390,7 @@ struct Router : Gateway {
                 if (left <= QuantRows) {
                     // Only the private hidden scratch is needed for the last FWHT.
                     fence<HardEvent::V_MTE3>();
-                    asc_sync_intra_arrive(PIPE_MTE3, empty);
+                    asc_sync_intra_arrive(PIPE_MTE3, empty + slot);
                 }
                 PipeBarrier<PIPE_V>();
                 const uint32_t offset = (block.row + start) * I + block.col;
@@ -400,7 +400,7 @@ struct Router : Gateway {
 #ifdef DEEPEP_EP64_TRACE
             active += GetSystemCycle() - startCycle;
             rows += block.count;
-            trace.event(50 + 3 * (job / workers));
+            trace.event(pairTraceSlot(job / workers) + 2);
 #endif
         }
         trace.counter(19, active);

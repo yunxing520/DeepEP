@@ -20,7 +20,7 @@ __aicore__ inline auto tensor(GM_ADDR ptr, Layout layout)
 // FIX writes two N256 results to adjacent columns of the same AIV's
 // mailbox. Wait once per pair and publish only after the up store.
 struct PairDestination {
-    uint32_t rows, subBlock, offset;
+    uint32_t rows, slot, offset;
 #ifdef DEEPEP_EP64_CORE_TRACE
     StageTrace trace;
     uint32_t tile;
@@ -32,20 +32,23 @@ struct PairStore {
     template<class TensorL0C>
     __aicore__ inline void operator()(const PairDestination& out, const TensorL0C& src, uint8_t unitFlag) const
     {
-        const uint32_t target = out.subBlock * SecondAiv;
+        // The normal path alternates AIVs. With host folding, the low
+        // flag bit and the UB address alternate together on AIV0.
+        const uint32_t target = HostFold ? out.slot : out.slot * SecondAiv;
+        const uint32_t buffer = PairUB + (HostFold ? out.slot * PairBytes : 0);
         if (out.offset == 0) {
 #ifdef DEEPEP_EP64_CORE_TRACE
-            out.trace.event(48 + 3 * out.tile);
+            out.trace.event(pairTraceSlot(out.tile));
 #endif
             asc_sync_intra_wait(PIPE_FIX, target | PairEmpty);
 #ifdef DEEPEP_EP64_CORE_TRACE
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-            out.trace.event(49 + 3 * out.tile);
+            out.trace.event(pairTraceSlot(out.tile) + 1);
 #endif
         }
         AscendC::LocalTensor<bfloat16_t> dst(AscendC::TPosition::VECCALC,
-            PairUB + out.offset * sizeof(bfloat16_t), PairRows * PairStride - out.offset);
+            buffer + out.offset * sizeof(bfloat16_t), PairRows * PairStride - out.offset);
         AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> params{};
         params.mSize = out.rows;
         params.nSize = Rotation;
@@ -54,7 +57,7 @@ struct PairStore {
         params.quantPre = ::QuantMode_t::F322BF16;
         params.unitFlag = unitFlag;
         params.dualDstCtl = 0;
-        params.subBlockId = out.subBlock;
+        params.subBlockId = HostFold ? 0 : out.slot;
         AscendC::Fixpipe<bfloat16_t, float, PairConfig>(dst, src.data()[src.layout()(src.coord())], params);
         if (out.offset != 0) asc_sync_intra_arrive(PIPE_FIX, target | PairFull);
     }
@@ -107,9 +110,7 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
             auto tb = GetTile(b, tla::MakeCoord(0, col), tla::MakeShape(K, Rotation));
             auto tsb = GetTile(sb, tla::MakeCoord(0, col), tla::MakeShape(K / 32, Rotation));
             if constexpr (first) {
-                // In the host-fold pipeline AIV1 runs the other wave.
-                const uint32_t target = HostFold ? 0 : (job / Cubes) % 2;
-                PairDestination dst{block.count, target, half * Rotation};
+                PairDestination dst{block.count, (job / Cubes) % 2, half * Rotation};
 #ifdef DEEPEP_EP64_CORE_TRACE
                 dst.trace = trace;
                 dst.tile = job / Cubes;
@@ -121,13 +122,13 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
                 mm(ta, tb, tc, shape, tsa, tsb);
             }
         }
-        if constexpr (first) trace.event(50 + 3 * (job / Cubes));
+        if constexpr (first) trace.event(pairTraceSlot(job / Cubes) + 2);
         else trace.event(100 + job / Cubes);
     }
     if constexpr (first) {
         trace.event(35);
         asc_sync_intra_wait(PIPE_FIX, PairEmpty);
-        asc_sync_intra_wait(PIPE_FIX, SecondAiv | PairEmpty);
+        asc_sync_intra_wait(PIPE_FIX, (HostFold ? 1 : SecondAiv) | PairEmpty);
     }
 }
 

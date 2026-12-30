@@ -14,6 +14,17 @@ constexpr uint32_t TraceWords = DEEPEP_EP64_CORE_TRACE;
 constexpr uint32_t TraceWords = 24;
 #endif
 
+// Seventeen FC1 tile triples fit before the packet counters. With M112
+// a highly skewed wave can need one more. FC2 uses at most slots 100..123.
+constexpr uint32_t MaxFirstTiles = (Rows / PairRows + Experts) * PairColumns;
+constexpr uint32_t MaxSecondTiles = (Rows / 256 + Experts - 1) * (H / Rotation);
+static_assert(MaxFirstTiles <= 18 * Cubes && MaxSecondTiles <= 24 * Cubes);
+
+__aicore__ inline uint32_t pairTraceSlot(uint32_t tile)
+{
+    return tile < 17 ? 48 + 3 * tile : 125;
+}
+
 struct StageTrace {
     __gm__ uint64_t* row;
 

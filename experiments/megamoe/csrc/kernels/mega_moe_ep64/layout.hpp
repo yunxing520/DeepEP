@@ -62,9 +62,12 @@ constexpr uint32_t stripeTokens(uint32_t batch)
     return (batch + stripes - 1) / stripes;
 }
 
-// Each AIV has a private BF16 [128, gate256 + up256] slot. The high
-// target bit selects the second AIV of this cube on the intra-core channel.
-constexpr uint32_t PairUB = 64 * 1024, PairRows = 128, PairStride = 2 * Rotation;
+// With AIV1 busy on the other wave, place two Gate/Up slots on AIV0.
+// Its low 24 KiB contain the activation and H256 scratch buffers.
+constexpr uint32_t PairUB = (HostFold ? 24 : 64) * 1024;
+constexpr uint32_t PairRows = HostFold ? 112 : 128, PairStride = 2 * Rotation;
+constexpr uint32_t PairBytes = PairRows * PairStride * sizeof(uint16_t);
+static_assert(PairUB + (HostFold ? 2 : 1) * PairBytes <= 248 * 1024);
 constexpr uint32_t PairFull = 12, PairEmpty = 14, SecondAiv = 16;
 constexpr uint32_t PairColumns = I / Rotation;
 struct ProjectionJob {
