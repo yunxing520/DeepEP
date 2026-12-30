@@ -75,11 +75,15 @@ def core_events(row, cube, host_fold, states):
         until(23, '等待序号同步', 'sync')
         until(24, '打包输入与路由', 'route')
         until(1, '等待打包完成', 'sync')
+        receive = 45 if waves and row[45] else 2
         if row[25]:
             until(25, 'RoCE 发送输入', 'transfer')
-            until(2, '等待远端输入', 'wait')
+            until(receive, '等待远端输入', 'wait')
         else:
-            until(2, '跳过输入发送', 'control')
+            until(receive, '跳过输入发送', 'control')
+        if receive == 45:
+            until(46, '等待首批输入分片', 'sync')
+            until(2, '提交第二批输入', 'transfer')
         until(26, '等待全部输入分片', 'sync')
         if row[27]:
             until(27, '通知本机输入就绪', 'transfer')
@@ -95,8 +99,8 @@ def core_events(row, cube, host_fold, states):
         until(29, '等待直方图同步', 'sync')
         until(5, '合并专家计数', 'route')
         until(6, '拉取 MXFP4 行', 'transfer')
-        until(30, '等待 GET 完成', 'wait')
-        until(7, '复制重复命中', 'route')
+        until(30, '发布行号' if waves else '等待 GET 完成', 'route' if waves else 'wait')
+        until(7, '结束分发' if waves else '复制重复命中', 'route')
     for wave in range(2 if waves else 1):
         if waves:
             prefix = f'W{wave + 1} '
@@ -123,6 +127,8 @@ def core_events(row, cube, host_fold, states):
                 until(slot, 'FC2 分块计算', 'fc2')
             until(11, 'FC2 收尾', 'fc2')
         elif waves and wave == 0:
+            if row[44]:
+                until(44, '等待第二批输入就绪', 'wait')
             until(132, '下一波路由', 'route')
             until(157, '等待下一波直方图', 'sync')
             until(133, '下一波计数', 'route')

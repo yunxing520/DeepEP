@@ -403,20 +403,15 @@ struct Router : Gateway {
         trace.counter(20, rows);
     }
 
-    // Partition the flattened source token stream evenly over all 56 AIVs.
-    // A worker spans at most two sources, and always owns whole TopK rows.
-    __aicore__ inline uint32_t waveHost(uint32_t wave, uint32_t index) const
-    {
-        return host() ^ ((1 + 2 * wave + index) % Hosts);
-    }
-
+    // Partition half the token rows of all 64 sources over the 56 AIVs.
+    // A worker touches at most three consecutive source segments.
     __aicore__ inline void dispatchWave(uint32_t wave) const
     {
         const StageTrace marks = wave ? trace.nextWave() : trace;
-        const uint32_t first = worker * 2 * Lanes * batch / Vectors;
-        const uint32_t end = (worker + 1) * 2 * Lanes * batch / Vectors;
+        const uint32_t half = batch / 2;
+        const uint32_t first = worker * World * half / Vectors;
+        const uint32_t end = (worker + 1) * World * half / Vectors;
         const uint32_t length = end - first;
-        const uint32_t split = batch - first % batch;
         auto ids = ub<uint32_t>(0, MaxSlots);
         auto hits = ub<int32_t>(16384, MaxSlots);
         auto size = ub<int32_t>(32768, 8);
@@ -424,19 +419,21 @@ struct Router : Gateway {
         auto prefixes = ub<uint32_t>(37376, 64);
         auto index = ub<uint32_t>(38912, MaxSlots);
         auto stage = ub<uint8_t>(65536, 64 * PayloadBytes);
-        uint64_t inputs[2] = {}, maps[2] = {};
+        uint64_t inputs[3] = {}, maps[3] = {};
+        uint32_t spans[4] = {}, segments = 0;
         for (uint32_t start = first; start < end;) {
-            const uint32_t remote = waveHost(wave, start / (batch * Lanes));
-            const uint32_t peer = host() * Lanes + start / batch % Lanes;
-            const uint32_t t = start % batch;
-            const uint32_t rows = batch - t < end - start ? batch - t : end - start;
+            const uint32_t remote = start / (half * Lanes);
+            const uint32_t peer = host() * Lanes + start / half % Lanes;
+            const uint32_t t = start % half;
+            const uint32_t rows = half - t < end - start ? half - t : end - start;
             auto* peerPtr = peerBase(peer);
-            auto* src = peerPtr + Inputs + remote * InputBytes;
-            inputs[start != first] = reinterpret_cast<uint64_t>(src + t * PayloadBytes);
-            maps[start != first] = reinterpret_cast<uint64_t>(peerPtr + Metadata +
-                (remote * Lanes + lane()) * MetadataStride + t * TopK * 4);
-            DataCopy(ids[(start - first) * TopK], gm<uint32_t>(src + batch * PayloadBytes + t * TopK * 4), rows * TopK);
+            auto* src = peerPtr + Inputs + remote * InputBytes + wave * half * TokenBytes;
+            inputs[segments] = reinterpret_cast<uint64_t>(src + t * PayloadBytes);
+            maps[segments] = reinterpret_cast<uint64_t>(peerPtr + Metadata +
+                (remote * Lanes + lane()) * MetadataStride + (wave * half + t) * TopK * 4);
+            DataCopy(ids[(start - first) * TopK], gm<uint32_t>(src + half * PayloadBytes + t * TopK * 4), rows * TopK);
             start += rows;
+            spans[++segments] = start - first;
         }
         fence<HardEvent::MTE2_V>();
         asc_vf_call<compactRoutes>(reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),
@@ -485,8 +482,8 @@ struct Router : Gateway {
                 hist.SetValue(16 + e, row + 1);
                 index.SetValue(j, row);
                 const uint32_t t = j / TopK;
-                auto* src = reinterpret_cast<GM_ADDR>(t < split ? inputs[0] + t * PayloadBytes :
-                                                        inputs[1] + (t - split) * PayloadBytes);
+                const uint32_t segment = t < spans[1] ? 0 : (t < spans[2] ? 1 : 2);
+                auto* src = reinterpret_cast<GM_ADDR>(inputs[segment]) + (t - spans[segment]) * PayloadBytes;
                 DataCopy(stage[i * PayloadBytes], gm<uint8_t>(src), PayloadBytes);
             }
             fence<HardEvent::MTE2_MTE3>();
@@ -500,8 +497,10 @@ struct Router : Gateway {
         // Only the expert that owns a particular TopK position will be
         // queried. Publish the inverse row map while FC2 is still pending.
         fence<HardEvent::S_MTE3>();
-        DataCopy(gm<uint32_t>(reinterpret_cast<GM_ADDR>(maps[0])), index, (length < split ? length : split) * TopK);
-        if (length > split) DataCopy(gm<uint32_t>(reinterpret_cast<GM_ADDR>(maps[1])), index[split * TopK], (length - split) * TopK);
+        for (uint32_t i = 0; i < segments; ++i) {
+            DataCopy(gm<uint32_t>(reinterpret_cast<GM_ADDR>(maps[i])), index[spans[i] * TopK],
+                     (spans[i + 1] - spans[i]) * TopK);
+        }
         PipeBarrier<PIPE_ALL>();
         marks.event(30);
         marks.mark(7);
@@ -524,8 +523,9 @@ struct Router : Gateway {
         const uint32_t rowBase = wave ? SecondDown : Down;
         uint64_t peers[Lanes];
         for (uint32_t i = 0; i < Lanes; ++i) peers[i] = reinterpret_cast<uint64_t>(peerBase(host() * Lanes + i) + rowBase);
-        const uint32_t first = batch * worker / Vectors;
-        const uint32_t end = batch * (worker + 1) / Vectors;
+        const uint32_t half = batch / 2;
+        const uint32_t first = half * worker / Vectors;
+        const uint32_t end = half * (worker + 1) / Vectors;
         const uint32_t entries = (end - first) * TopK;
         auto ids = ub<uint32_t>(0, 128);
         auto weights = ub<float>(512, 128);
@@ -536,13 +536,12 @@ struct Router : Gateway {
         auto rows = ub<bfloat16_t>(49152, 24 * H);
         auto* acc = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
         auto* payload = reinterpret_cast<__ubuf__ int8_t*>(packet.GetPhyAddr());
-        for (uint32_t part = 0; part < 2; ++part) {
-            const uint32_t source = waveHost(wave, part);
-            auto* meta = base + Inputs + source * InputBytes + batch * PayloadBytes;
+        for (uint32_t source = 0; source < Hosts; ++source) {
+            auto* meta = base + Inputs + source * InputBytes + wave * half * TokenBytes + half * PayloadBytes;
             fence<HardEvent::S_MTE2>();
             DataCopy(ids, gm<uint32_t>(meta + first * TopK * 4), entries);
-            DataCopy(weights, gm<float>(meta + (batch + first) * TopK * 4), entries);
-            auto* maps = base + Metadata + source * Lanes * MetadataStride + first * TopK * 4;
+            DataCopy(weights, gm<float>(meta + (half + first) * TopK * 4), entries);
+            auto* maps = base + Metadata + source * Lanes * MetadataStride + (wave * half + first) * TopK * 4;
             DataCopy(map, gm<uint32_t>(maps), DataCopyParams{Lanes, static_cast<uint16_t>(entries / 8),
                      static_cast<uint16_t>(MetadataStride / 32 - entries / 8), 0});
             fence<HardEvent::MTE2_S>();
@@ -575,7 +574,7 @@ struct Router : Gateway {
                         Duplicate(zero, int32_t(0), PacketBytes / 4);
                     }
                     fence<HardEvent::V_MTE3>();
-                    const uint32_t slot = source * MaxBatch + start + i;
+                    const uint32_t slot = source * MaxBatch + wave * half + start + i;
                     DataCopy(gm<uint8_t>(base + HostSend + slot * PacketBytes), packet, PacketBytes);
                     fence<HardEvent::MTE3_V>();
                 }
@@ -766,7 +765,11 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             groupedGemm<I, H>(base + Hidden, base + HiddenScale, w2, meta2,
                               base + (wave ? SecondDown : Down), batch, sizes, trace);
 #elif defined(__DAV_C310_VEC__)
-            if (wave == 0) router.dispatchWave(1);
+            if (wave == 0) {
+                router.finishInputs();
+                trace.event(44);
+                router.dispatchWave(1);
+            }
 #endif
             trace.mark(11);
             rendezvous();

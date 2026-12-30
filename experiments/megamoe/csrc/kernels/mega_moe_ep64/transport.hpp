@@ -138,14 +138,13 @@ struct Gateway {
         const uint32_t peer = remote * Lanes + lane(), stripe = worker % Stripes;
         if (stripe >= activeStripes(batch)) return;
         if (Return && stripe * stripeTokens(batch) >= batch) return;
-        // Pair each remote transfer with its reciprocal. XOR distances 1
-        // and 2 form the first wave, distance 3 and the local host the second.
-        if (HostFold && Return && ((remote ^ host()) == 3) != (wave == 1)) return;
+        if (HostFold && stripe / (Stripes / 2) != wave) return;
         const auto packet = transfer(Return, host(), remote, stripe, batch, packets);
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
         RocePutBytes(base + packet.dst, base + packet.src, packet.bytes, peer, scratch, stripe + 1);
         RocePublishCommit(base + packet.commit, base + Sequence, peer, scratch, stripe + 1);
         if constexpr (!Replica) RoceFinishOutstanding(peer, scratch, stripe + 1);
+        if (HostFold && !Return && wave == 1) return;
         trace.event(Return ? 33 : 25);
         if constexpr (HostFold && Return) return;
         RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
@@ -163,7 +162,27 @@ struct Gateway {
         RoceFinishOutstanding(remote * Lanes + lane(), scratch, stripe + 1);
     }
 
-    // Only after all RoCE stripes arrive may local peers start their GETs.
+    // The second half is in flight during the first gather and FC1. Consume
+    // it only after the four receive commits and a separate local handshake.
+    __aicore__ inline void finishInputs() const
+    {
+        const uint32_t remote = worker / Stripes, stripe = worker % Stripes;
+        if (remote < Hosts && remote != host() && stripe >= Stripes / 2) {
+            const auto packet = transfer(false, host(), remote, stripe, batch, 0);
+            auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
+            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
+                           epoch, remote * Lanes + lane(), scratch, stripe + 1);
+        }
+        SyncAll<true>();
+        if (worker < Lanes && worker != lane()) {
+            const auto route = localRoute(rank, 2 * Lanes + worker);
+            signal(route, route.commit);
+            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + route.wait), epoch, route.peer);
+        }
+        SyncAll<true>();
+    }
+
+    // Only after all required RoCE stripes arrive may local peers start their GETs.
     // The worker for source host 0 also owns QP0 on this peer.
     __aicore__ inline void publishInputs() const
     {
@@ -241,6 +260,9 @@ struct Gateway {
             // columns remain K-contiguous for the two CATLASS input layouts.
             const uint32_t first = batch * worker / metadataWorker;
             const uint32_t rows = batch * (worker + 1) / metadataWorker - first;
+            // Split at an exact worker boundary. Each half contains payload,
+            // IDs and coefficients, so either can be consumed independently.
+            if (HostFold && worker >= metadataWorker / 2) packet += batch / 2 * RouteBytes;
             if (rows) {
                 auto tmp = ub<uint8_t>(0, rows * PayloadBytes);
                 DataCopy(tmp, gm<uint8_t>(x + first * CodeBytes),
@@ -257,7 +279,13 @@ struct Gateway {
         } else if (worker < metadataWorker) {
             const auto part = inputSlice(batch * ScaleBytes, worker - CodeWorkers, ScaleWorkers);
             copy(scales + part.offset, xScale + part.offset, part.bytes);
-        } else if (worker == metadataWorker && (!Replica || HostFold)) {
+        } else if (HostFold && worker < metadataWorker + 2) {
+            const uint32_t half = batch / 2;
+            const uint32_t wave = worker - metadataWorker;
+            auto* route = packet + wave * half * TokenBytes + half * PayloadBytes;
+            copy(route, ids + wave * half * TopK * 4, half * TopK * 4);
+            copy(route + half * TopK * 4, weights + wave * half * TopK * 4, half * TopK * 4);
+        } else if (worker == metadataWorker && !Replica) {
             copy(meta, ids, batch * TopK * sizeof(uint32_t));
         } else if (worker == metadataWorker + 1) {
             copy(meta + batch * TopK * sizeof(uint32_t), weights, batch * TopK * sizeof(float));
@@ -273,6 +301,12 @@ struct Gateway {
         SyncAll<true>();
         trace.mark(1);
         exchange<false>();
+        if constexpr (HostFold) {
+            trace.event(45);
+            SyncAll<true>();
+            trace.event(46);
+            exchange<false>(0, 1);
+        }
         trace.mark(2);
         publishInputs();
         trace.mark(3);
