@@ -264,6 +264,43 @@ __simd_vf__ inline void encode(__ubuf__ float* sum, __ubuf__ int8_t* packet)
     }
 }
 
+// Decode four compact host ranges in ascending host order. Missing
+// contributions point at the zero packet, including its scale. The count
+// and each range advance once per token on the scalar side.
+__simd_callee__ inline void addHost(AscendC::Reg::RegTensor<float>& acc, __ubuf__ int8_t* packet,
+                                    uint16_t offset)
+{
+    using namespace AscendC::Reg;
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<float> scale, value;
+    RegTensor<int32_t> q;
+    LoadAlign<float, LoadDist::DIST_BRC_B32>(scale, reinterpret_cast<__ubuf__ float*>(packet + H));
+    LoadAlign<int8_t, LoadDist::DIST_UNPACK4_B8>(reinterpret_cast<RegTensor<int8_t>&>(q), packet + offset);
+    ShiftLefts(q, q, static_cast<int16_t>(24), mask);
+    ShiftRights(q, q, static_cast<int16_t>(24), mask);
+    Cast<float, int32_t, ExpandInt>(value, q, mask);
+    Mul(value, value, scale, mask);
+    Add(acc, acc, value, mask);
+}
+
+__simd_vf__ inline void decodeRanges(__ubuf__ int8_t* a, __ubuf__ int8_t* b, __ubuf__ int8_t* c,
+                                    __ubuf__ int8_t* d, __ubuf__ bfloat16_t* output)
+{
+    using namespace AscendC::Reg;
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    for (uint16_t i = 0; i < H; i += 64) {
+        RegTensor<float> acc;
+        Duplicate(acc, 0.f);
+        addHost(acc, a, i);
+        addHost(acc, b, i);
+        addHost(acc, c, i);
+        addHost(acc, d, i);
+        RegTensor<bfloat16_t> result;
+        Cast<bfloat16_t, float, Activation::CAST_FP32_TO_BF16>(result, acc, mask);
+        StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(output + i, result, mask);
+    }
+}
+
 // Accumulate in ascending owner order in registers and round once to BF16.
 __simd_vf__ inline void decodeFold(__ubuf__ int8_t* packets, uint16_t count, __ubuf__ bfloat16_t* output)
 {

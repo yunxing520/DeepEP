@@ -1055,32 +1055,55 @@ struct Router : Gateway {
             trace.event(110 + g);
         }
         trace.mark(21);
-        auto slots = ub<uint32_t>(8192, Hosts * MaxBatch);
+        auto slots = ub<uint32_t>(0, Hosts * MaxStripeTokens);
         fence<HardEvent::S_MTE2>();
         DataCopy(slots, gm<uint32_t>(base + WaveReceive + firstToken * 4),
                  DataCopyParams{Hosts, static_cast<uint16_t>(width / 8),
                                 static_cast<uint16_t>((MaxBatch - width) / 8), 0});
         fence<HardEvent::MTE2_S>();
-        auto packets = ub<uint8_t>(32768, Hosts * PacketBytes);
-        auto result = ub<bfloat16_t>(65536, H);
-        for (uint32_t t = begin; t < end; ++t) {
-            uint16_t present = 0;
-            for (uint32_t h = 0; h < Hosts; ++h) {
+        // Slots are dense within a stripe even when some hosts have no
+        // contribution for a given token. One DMA per contributing host
+        // covers this reader's complete interval, including partial windows.
+        constexpr uint32_t maxRows = (MaxStripeTokens + readers - 1) / readers;
+        constexpr uint32_t zero = Hosts * MaxStripeTokens * 4;
+        constexpr uint32_t start = zero + PacketBytes;
+        constexpr uint32_t resultOffset = start + Hosts * maxRows * PacketBytes;
+        static_assert(Hosts == 4 && resultOffset + maxRows * H * 2 <= 248 * 1024);
+        auto packets = ub<uint8_t>(start, Hosts * maxRows * PacketBytes);
+        auto result = ub<bfloat16_t>(resultOffset, maxRows * H);
+        auto empty = ub<uint32_t>(zero, PacketBytes / 4);
+        Duplicate(empty, uint32_t{0}, PacketBytes / 4);
+        uint32_t locations[Hosts * maxRows];
+        for (uint32_t h = 0; h < Hosts; ++h) {
+            uint32_t first = InvalidSlot, count = 0;
+            for (uint32_t t = begin; t < end; ++t) {
                 const uint32_t slot = slots.GetValue(h * width + t);
-                if (slot == InvalidSlot) continue;
-                const uint32_t offset = h == host() ? HostSend : HostInbox;
-                auto* src = base + offset + (h * MaxBatch + slot) * PacketBytes;
-                DataCopy(packets[present * PacketBytes], gm<uint8_t>(src), PacketBytes);
-                ++present;
+                uint32_t address = zero;
+                if (slot != InvalidSlot) {
+                    if (!count) first = slot;
+                    address = start + (h * maxRows + count++) * PacketBytes;
+                }
+                locations[(t - begin) * Hosts + h] = address;
             }
-            fence<HardEvent::MTE2_V>();
-            asc_vf_call<decodeFold>(reinterpret_cast<__ubuf__ int8_t*>(packets.GetPhyAddr()), present,
-                                    reinterpret_cast<__ubuf__ bfloat16_t*>(result.GetPhyAddr()));
-            fence<HardEvent::V_MTE2>();
-            fence<HardEvent::V_MTE3>();
-            DataCopy(gm<bfloat16_t>(output + (firstToken + t) * H * 2), result, H);
-            fence<HardEvent::MTE3_V>();
+            if (count) {
+                const uint32_t offset = h == host() ? HostSend : HostInbox;
+                auto* src = base + offset + (h * MaxBatch + first) * PacketBytes;
+                DataCopy(packets[h * maxRows * PacketBytes], gm<uint8_t>(src), count * PacketBytes);
+            }
         }
+        fence<HardEvent::MTE2_V>();
+        PipeBarrier<PIPE_V>();
+        for (uint32_t t = 0; t < end - begin; ++t) {
+            const auto* ptr = locations + t * Hosts;
+            asc_vf_call<decodeRanges>(reinterpret_cast<__ubuf__ int8_t*>(ptr[0]),
+                                      reinterpret_cast<__ubuf__ int8_t*>(ptr[1]),
+                                      reinterpret_cast<__ubuf__ int8_t*>(ptr[2]),
+                                      reinterpret_cast<__ubuf__ int8_t*>(ptr[3]),
+                                      reinterpret_cast<__ubuf__ bfloat16_t*>(result.GetPhyAddr()) + t * H);
+        }
+        fence<HardEvent::V_MTE3>();
+        DataCopy(gm<bfloat16_t>(output + (firstToken + begin) * H * 2), result, (end - begin) * H);
+        fence<HardEvent::MTE3_S>();
         trace.mark(22);
         if (worker % 2 && worker / 2 < RemoteHosts * Stripes)
             queue(remoteSlice(worker / 2)).retire();
