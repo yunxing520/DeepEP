@@ -42,9 +42,9 @@ int main(int argc, char**) {
     static_assert(WaveEnd < ReplicaWorkspaceBytes);
     if (argc > 1) {
         for (uint32_t group = 0; group < Hosts; ++group) {
-            const auto segment = segmentFor(group);
-            for (uint32_t i = 0; i < segment.count; ++i) {
-                const auto part = group ? remoteSlice(segment.first + i) : Slice{0, i};
+            for (uint32_t i = 0; i < gatherStripes(group); ++i) {
+                const auto part = gatherSlice(group, i);
+                if (!part.peer) assert(localGroup(part.stripe) == group);
                 std::cout << group << ' ' << part.peer << ' ' << part.stripe << '\n';
             }
         }

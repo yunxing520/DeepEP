@@ -10,6 +10,13 @@ constexpr uint32_t FirstStripes = 2;
 constexpr uint32_t LaunchStripes = 2;
 constexpr uint32_t MiddleStripes = (Stripes - FirstStripes + 1) / 2;
 constexpr uint32_t TailStripes = Stripes - FirstStripes - MiddleStripes;
+constexpr uint32_t LocalFirst = 4;
+constexpr uint32_t LocalMiddle = (Stripes - LocalFirst + 1) / 2;
+constexpr uint32_t LocalTail = Stripes - LocalFirst - LocalMiddle;
+constexpr uint32_t MaxGatherStripes = 14;
+static_assert(LocalFirst > 0 && LocalFirst <= Stripes);
+static_assert(MiddleStripes * RemoteHosts + LocalMiddle <= MaxGatherStripes);
+static_assert(TailStripes * RemoteHosts + LocalTail <= MaxGatherStripes);
 // W1 pairs local input with the first remote segment. The next
 // two segments can each proceed through FC1, activation and FC2 alone.
 constexpr uint32_t DownPhases = 3;

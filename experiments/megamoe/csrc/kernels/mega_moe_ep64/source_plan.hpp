@@ -127,6 +127,31 @@ EP64_INLINE constexpr Slice remoteSlice(uint32_t owner)
     return {1 + owner % RemoteHosts, owner / RemoteHosts};
 }
 
+// The local stripes have their own cut points. Keep their packet
+// ownership fixed, but append their input rows to the corresponding
+// remote compute wave. No extra network traffic is generated.
+EP64_INLINE constexpr uint32_t localGroup(uint32_t stripe)
+{
+    if (stripe < LocalFirst) return 0;
+    return stripe < LocalFirst + LocalMiddle ? 2 : 3;
+}
+
+EP64_INLINE constexpr uint32_t gatherStripes(uint32_t group)
+{
+    if (!group) return LocalFirst;
+    const uint32_t count = segmentFor(group).count;
+    return group == 1 ? count : count + (group == 2 ? LocalMiddle : LocalTail);
+}
+
+EP64_INLINE constexpr Slice gatherSlice(uint32_t group, uint32_t position)
+{
+    if (!group) return {0, position};
+    const auto segment = segmentFor(group);
+    if (position < segment.count) return remoteSlice(segment.first + position);
+    const uint32_t first = group == 2 ? LocalFirst : LocalFirst + LocalMiddle;
+    return {0, first + position - segment.count};
+}
+
 struct FoldTask {
     Slice slice;
     uint32_t part, workers;

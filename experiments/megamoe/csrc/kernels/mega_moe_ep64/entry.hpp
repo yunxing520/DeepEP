@@ -526,10 +526,11 @@ struct Router : Gateway {
         const auto segment = segmentFor(group);
         const uint32_t width = batch / Stripes;
         const Wave wave{base, epoch, phaseFor(group)};
-        const uint32_t total = segment.count * Lanes * width;
+        const uint32_t stripes = gatherStripes(group);
+        const uint32_t total = stripes * Lanes * width;
         const uint32_t first = id * total / Cubes;
         const uint32_t length = (id + 1) * total / Cubes - first;
-        const uint32_t laneRows = segment.count * width;
+        const uint32_t laneRows = stripes * width;
         const uint32_t firstLane = first / laneRows;
         const uint32_t lastLane = (first + length - 1) / laneRows;
         // A peer's input spans fewer than two worker widths. At most
@@ -552,9 +553,8 @@ struct Router : Gateway {
         }
         trace.event(event);
         constexpr uint32_t entries = 4096;
-        constexpr uint32_t maxPieces = 8;
-        static_assert((4 * RemoteHosts * Lanes + Cubes - 1) / Cubes + 1 <= maxPieces);
-        static_assert(((4 * RemoteHosts * Lanes * MaxStripeTokens + Cubes - 1) / Cubes) * TopK <= entries);
+        constexpr uint32_t maxPieces = (MaxGatherStripes * Lanes + Cubes - 1) / Cubes + 1;
+        static_assert(((MaxGatherStripes * Lanes * MaxStripeTokens + Cubes - 1) / Cubes) * TopK <= entries);
         auto ids = ub<uint32_t>(0, entries);
         auto stripeFlags = ub<uint32_t>(16384, maxPieces * 8);
         auto hits = ub<int32_t>(20480, entries);
@@ -574,9 +574,8 @@ struct Router : Gateway {
         // stripes in a different order.
         for (uint32_t start = first; start < first + length;) {
             const uint32_t piece = start / width;
-            const uint32_t peer = host() * Lanes + piece / segment.count;
-            const uint32_t pos = piece % segment.count;
-            const auto slice = group ? remoteSlice(segment.first + pos) : Slice{0, pos};
+            const uint32_t peer = host() * Lanes + piece / stripes;
+            const auto slice = gatherSlice(group, piece % stripes);
             const uint32_t source = sourceHost(host(), slice.peer);
             const uint32_t t = start % width;
             const uint32_t left = first + length - start;
@@ -590,8 +589,8 @@ struct Router : Gateway {
             maps[segments] = reinterpret_cast<uint64_t>(ptr + WaveMap +
                 (source * Lanes + lane()) * MetadataStride + (token + t) * TopK * 4);
             addresses[segments] = reinterpret_cast<uint64_t>(input + t * TopK * 4);
-            const uint32_t marker = group ? transfer(false, host(), source, slice.stripe, batch, 0).wait
-                                          : PackReady + (MetadataPackers + slice.stripe) * Line;
+            const uint32_t marker = slice.peer ? transfer(false, host(), source, slice.stripe, batch, 0).wait
+                                               : PackReady + (MetadataPackers + slice.stripe) * Line;
             markers[segments] = reinterpret_cast<uint64_t>(ptr + marker);
             start += rows;
             spans[++segments] = start - first;
@@ -750,6 +749,10 @@ struct Router : Gateway {
         auto receive = ub<uint32_t>(8704, MaxStripeTokens);
         auto cuts = ub<uint32_t>(9216, CutEntries);
         auto* meta = base + Inputs + first * TokenBytes;
+        // Later local stripes are planned before their compute gather.
+        if (!group && task.slice.stripe >= LocalFirst)
+            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + PackReady +
+                           (MetadataPackers + task.slice.stripe) * Line), epoch, rank);
         DataCopy(ids, gm<uint32_t>(meta + source * InputBytes), width * TopK);
         if (group) DataCopy(own, gm<uint32_t>(meta + host() * InputBytes), width * TopK);
         fence<HardEvent::MTE2_S>();
@@ -840,7 +843,7 @@ struct Router : Gateway {
         const auto width = batch / Stripes;
         const uint32_t source = sourceHost(host(), task.slice.peer);
         const auto slot = task.slice.slot();
-        const Wave wave{base, epoch, phaseFor(group)};
+        const Wave wave{base, epoch, phaseFor(group ? group : localGroup(stripe))};
         const uint32_t phase = wave.index;
         const uint32_t detail = 1 + 3 * group;
         wave.wait(PlanReady, slot);
@@ -1261,7 +1264,9 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
         // Odd AIVs have W1 results while the paired AIVs still run W2.
         // They own only nonzero parts of local stripes, so none can wait
         // for the final publisher before contributing to remote stripes.
-        if (router.worker % 2) {
+        const uint32_t local = localGroup(foldTask(router.worker, 0).slice.stripe);
+        const bool earlyLocal = router.worker % 2 && local == 0;
+        if (earlyLocal) {
             router.foldSource(0, firstReady);
             router.trace.event(27);
         }
@@ -1273,7 +1278,12 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
         if constexpr (DownPhases == 3) secondReady = 0;
         router.foldSource(3, secondReady);
         router.trace.event(25);
-        if (router.worker % 2 == 0) router.foldSource(0, firstReady);
+        if (!earlyLocal) {
+            // Reuse observations only within a phase. A stripe from
+            // the middle wave uses a different set of inverse maps.
+            uint32_t localReady = !local ? firstReady : phaseFor(local) == phaseFor(3) ? secondReady : 0;
+            router.foldSource(0, localReady);
+        }
         router.trace.mark(16);
         router.finishSources(output, counts);
 #endif
