@@ -717,14 +717,14 @@ struct Router : Gateway {
 #endif
     }
 
-    // Each gateway can consume expert rows once all columns of this wave
-    // are visible on the participating lanes. AIV1 signals W1, AIV0 W2.
-    __aicore__ inline void announceDown(uint32_t index) const
+    // Each cube owns a disjoint subset of output columns and rows. The
+    // gateway can read the phase after all participating stores are visible.
+    __aicore__ inline void announceDown(uint32_t phase) const
     {
         if (worker / 2 >= Lanes) return;
-        const Wave wave{base, epoch, index};
-        for (uint32_t i = 0; i < Cubes; ++i) wave.wait(CubeReady, index * Cubes + i);
-        announce(DownReady, index, index);
+        const Wave wave{base, epoch, phase ? 1U : 0U};
+        for (uint32_t i = 0; i < Cubes; ++i) wave.wait(CubeReady, phase * Cubes + i);
+        announce(DownReady, phase, phase);
     }
 
     __aicore__ inline void foldSource(uint32_t group) const
@@ -737,6 +737,7 @@ struct Router : Gateway {
         const uint32_t source = sourceHost(host(), task.slice.peer);
         const auto slot = task.slice.slot();
         const Wave wave{base, epoch, group / 2};
+        const uint32_t phase = downPhase(group);
         wave.wait(PlanReady, slot);
         auto cuts = ub<uint32_t>(12544, CutEntries);
         auto slots = ub<uint32_t>(10240, MaxStripeTokens);
@@ -778,7 +779,7 @@ struct Router : Gateway {
             for (uint32_t i = 0; i < Lanes; ++i) {
                 if (((needed & ~ready) >> i) & 1U)
                     RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + DownReady +
-                                   (wave.index * Lanes + i) * Line), epoch, host() * Lanes + i);
+                                   (phase * Lanes + i) * Line), epoch, host() * Lanes + i);
             }
             ready |= needed;
             auto* maps = base + WaveMap + source * Lanes * MetadataStride + first * TopK * 4;
@@ -862,7 +863,7 @@ struct Router : Gateway {
                 // Cover readers with zero hits on this stripe as well.
                 if (last && (stripe == FirstStripes - 1 || stripe == Stripes - 1))
                     for (uint32_t i = 0; i < Lanes; ++i)
-                        wave.wait(DownReady, wave.index * Lanes + i);
+                        wave.wait(DownReady, phase * Lanes + i);
                 if (!window) trace.event(100 + 2 * group);
                 const uint32_t limit = cuts.GetValue(16 + window);
                 trace.event(48 + window);
@@ -1093,9 +1094,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             trace.mark(10);
             groupedGemm<I, H>(base + WaveHidden + row * I / 2, base + WaveScale + row * I / ScaleGroup,
                               w2, meta2, base + WaveDown + row * H * 2, batch, nullptr, trace, wave);
-            SetFlag<HardEvent::FIX_S>(0);
-            WaitFlag<HardEvent::FIX_S>(0);
-            wave.publish(CubeReady, index * Cubes + GetBlockIdx());
+            wave.publishDown(downPhase(index * 2 + 1));
             trace.mark(19);
             if (!index) trace = trace.nextWave();
         }
@@ -1120,14 +1119,14 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.trace = trace.nextWave();
             router.activate(clamp, nullptr, {base, epoch, 1});
             router.trace.mark(19);
-            router.announceDown(1);
+            router.announceDown(downPhase(2));
         } else {
             router.gatherSource(1);
             router.planSource(1);
             router.gatherSource(2);
             router.planSource(2);
             trace.mark(19);
-            router.announceDown(0);
+            router.announceDown(downPhase(1));
             router.trace = trace.nextWave();
             router.trace.mark(19);
             router.foldSource(1);
@@ -1136,6 +1135,10 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
         // Let G2 drain during G3, then cover the last PUTs with local work.
         router.foldSource(2);
         router.trace.event(24);
+        if (router.worker % 2 == 0) {
+            router.announceDown(downPhase(3));
+            router.trace.event(26);
+        }
         router.foldSource(3);
         router.trace.event(25);
         router.foldSource(0);

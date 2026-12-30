@@ -134,7 +134,7 @@ def core_events(row, cube, host_fold, states):
                     until(detail + 2, '等待读取 ID', 'transfer')
                 elif group == 1 and row[20]:
                     until(20, '提交对端 G3 输入', 'transfer')
-                until(event + 1, '扫描路由与写直方图', 'route')
+                until(event + 1, '扫描路由与写直方图' if sliced else '扫描路由', 'route')
                 if sliced:
                     until(detail + 3, '等待直方图', 'sync')
                 until(event + 2, '直方图与行布局', 'route')
@@ -173,11 +173,13 @@ def core_events(row, cube, host_fold, states):
             prefix = ''
             if sliced:
                 if activation:
-                    until(20, '等待 W2 FC2 与本机通知', 'wait')
+                    until(20, '等待分段 2 FC2 与本机通知' if row[26] else '等待 W2 FC2 与本机通知', 'wait')
                 for group, slot in ((1, 20), (2, 24), (3, 25)):
                     if activation and group == 1:
                         continue
                     prefix = f'分段 {group} '
+                    if activation and group == 3 and row[26]:
+                        until(26, '等待 FC2 与本机通知', 'wait')
                     if row[100 + group * 2]:
                         until(100 + group * 2, '归并与等待其他生产者', 'fold')
                         if row[32] and not activation:

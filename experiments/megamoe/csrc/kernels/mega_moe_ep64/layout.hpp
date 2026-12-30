@@ -9,6 +9,7 @@ constexpr uint32_t RemoteHosts = Hosts - 1;
 constexpr uint32_t FirstStripes = 2;
 constexpr uint32_t LaunchStripes = 2;
 constexpr uint32_t TailStripes = (Stripes - FirstStripes) / 2;
+constexpr uint32_t DownPhases = 3;
 constexpr uint32_t MaxFoldParts = 2 * ((Cubes + 2 * RemoteHosts - 1) / (2 * RemoteHosts));
 static_assert(FirstStripes == 2 || FirstStripes == 4);
 static_assert(LaunchStripes == 2 || LaunchStripes == 4 || LaunchStripes == Stripes);
@@ -146,7 +147,7 @@ constexpr InputSlice inputSlice(uint32_t bytes, uint32_t worker, uint32_t worker
 // Control lines are never reset. Dispatch and return each have their own generation.
 constexpr uint32_t Sequence = 0;
 constexpr uint32_t NetworkFlags = 512;
-constexpr uint32_t LocalFlags = NetworkFlags + (HostFold ? 1 + ReturnWindows : 2) * Hosts * Stripes * Line;
+constexpr uint32_t LocalFlags = NetworkFlags + 2 * Hosts * Stripes * Line;
 constexpr uint32_t ReturnFlags = LocalFlags + Lanes * Line;
 constexpr uint32_t Histogram = ReturnFlags + World * Line;
 constexpr uint32_t Inputs = Histogram + World * 64;
@@ -191,11 +192,14 @@ constexpr uint32_t LayoutReady = GatherReady + Hosts * Cubes * Line;
 constexpr uint32_t GroupReady = LayoutReady + 2 * Line;
 constexpr uint32_t PairReady = GroupReady + Hosts * Line;
 constexpr uint32_t CubeReady = PairReady + Hosts * MaxGroupPairs * Line;
-constexpr uint32_t DownReady = CubeReady + 2 * Cubes * Line;
-constexpr uint32_t PlanReady = DownReady + 2 * Lanes * Line;
+constexpr uint32_t DownReady = CubeReady + DownPhases * Cubes * Line;
+constexpr uint32_t PlanReady = DownReady + DownPhases * Lanes * Line;
 constexpr uint32_t FoldReady = PlanReady + Hosts * Stripes * Line;
 constexpr uint32_t StripeReady = FoldReady + Hosts * Stripes * MaxFoldParts * Line;
-constexpr uint32_t WaveEnd = StripeReady + Hosts * Stripes * Line;
+// Keep the input and local control region at the same address across
+// consecutive small/large launches on the shared replica workspace.
+constexpr uint32_t WindowFlags = StripeReady + Hosts * Stripes * Line;
+constexpr uint32_t WaveEnd = WindowFlags + ReturnWindows * Hosts * Stripes * Line;
 static_assert(!HostFold || WaveEnd <= ReplicaWorkspaceBytes - 2 * World * Line);
 static_assert(Hosts * Stripes <= Vectors && Lanes <= Vectors);
 static_assert(TokenBytes == 2240 && PacketBytes == 4160);
@@ -245,7 +249,7 @@ constexpr Transfer transfer(bool returning, uint32_t host, uint32_t remote, uint
     const uint32_t inputChunk = (batch * TokenBytes + group - 1) / group * Line;
     if (HostFold && returning) {
         const uint32_t first = stripeBegin(batch, stripe) + packetStart;
-        const uint32_t flags = NetworkFlags + ((window + 1) * Hosts * Stripes + stripe) * Line;
+        const uint32_t flags = WindowFlags + (window * Hosts * Stripes + stripe) * Line;
         return {HostSend + (remote * MaxBatch + first) * PacketBytes,
                 HostInbox + (host * MaxBatch + first) * PacketBytes, packets * PacketBytes,
                 flags + host * Stripes * Line, flags + remote * Stripes * Line};

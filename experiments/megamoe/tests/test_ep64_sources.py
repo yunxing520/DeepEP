@@ -154,7 +154,7 @@ int main(int argc, char**) {
                 const auto rows = packets[end] - packets[start];
                 const auto send = transfer(true,0,3,stripe,batch,rows,window,packets[start]);
                 const auto read = transfer(true,3,0,stripe,batch,0,window);
-                assert(send.commit == read.wait && send.commit < LocalFlags);
+                assert(send.commit == read.wait && send.commit >= WindowFlags && send.commit < WaveEnd);
                 assert(send.commit == tx.commit + window * Hosts * Stripes * Line);
                 assert(send.src == tx.src + packets[start] * PacketBytes);
                 assert(send.dst == tx.dst + packets[start] * PacketBytes);

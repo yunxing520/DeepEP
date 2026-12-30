@@ -14,6 +14,15 @@ struct Wave {
         WriteGmBypassDCache(reinterpret_cast<__gm__ uint32_t*>(base + region + slot * Line), epoch);
     }
 
+#ifdef __DAV_C310_CUBE__
+    __aicore__ inline void publishDown(uint32_t phase) const
+    {
+        AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+        publish(CubeReady, phase * Cubes + AscendC::GetBlockIdx());
+    }
+#endif
+
     __aicore__ inline void wait(uint32_t region, uint32_t slot) const
     {
         auto* flag = reinterpret_cast<__gm__ uint32_t*>(base + region + slot * Line);
@@ -106,7 +115,11 @@ struct WaveCursor {
                 }
             } else {
                 partner = wave.span(group ^ 1U, expert);
-                join = part ? contiguous(partner, current) : contiguous(current, partner);
+                const auto earlier = part ? partner : current;
+                const auto later = part ? current : partner;
+                // Keep compact short pairs in the first phase. Their inner
+                // boundary may be unaligned. Long W2 spans can run separately.
+                join = contiguous(earlier, later) && (!wave.index || earlier.count <= ShortRows);
                 if (join) rows = part ? 0 : partner.row + partner.count - current.row;
             }
             const auto parts = (rows + TileRows - 1) / TileRows;
@@ -129,6 +142,13 @@ struct WaveCursor {
             if (++expert == Experts) {
                 expert = 0;
                 ++part;
+#ifdef __DAV_C310_CUBE__
+                // Each core walks the same monotonic list, including cores
+                // with no jobs here. All FIX stores for part 0 precede this
+                // fence, even when the next hidden tile is still pending.
+                if constexpr (!First)
+                    if (wave.index && part == 1) wave.publishDown(downPhase(2));
+#endif
             }
         }
         return false;

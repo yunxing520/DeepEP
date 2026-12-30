@@ -104,6 +104,13 @@ EP64_INLINE constexpr Segment segmentFor(uint32_t group)
     return {(FirstStripes + (group - 2) * TailStripes) * RemoteHosts, TailStripes * RemoteHosts};
 }
 
+// Local and first remote rows share FC2 tiles. Each of the remaining
+// remote groups has its own fence so the middle stripes can drain first.
+EP64_INLINE constexpr uint32_t downPhase(uint32_t group)
+{
+    return group ? group - 1 : 0;
+}
+
 struct Slice {
     uint32_t peer, stripe;
 
