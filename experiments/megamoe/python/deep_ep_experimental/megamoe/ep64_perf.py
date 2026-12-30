@@ -38,7 +38,8 @@ class ReplayTimer:
         self.samples = torch.zeros((WORLD, 64, 2), dtype=torch.int64, device=self.device)
         self.trace = None
         if trace:
-            self.trace = torch.zeros((calls, 16 + 84 * 128 * 2), dtype=torch.int32, device=self.device)
+            self.trace_words = 256 if op.host_fold else 128
+            self.trace = torch.zeros((calls, 16 + 84 * self.trace_words * 2), dtype=torch.int32, device=self.device)
         self.pass_id = 0
         t0 = self.now()
         wall = time.monotonic_ns()
@@ -121,7 +122,7 @@ class ReplayTimer:
             if self.trace is not None:
                 path = directory / 'trace' / f'rank_{self.group.rank()}'
                 path.mkdir(exist_ok=True, parents=True)
-                stamps = self.trace[3:, 16:].contiguous().view(torch.int64).reshape(-1, 84, 128)
+                stamps = self.trace[3:, 16:].contiguous().view(torch.int64).reshape(-1, 84, self.trace_words)
                 np.savez_compressed(path / f'{len(rounds)}.npz', cycles=stamps.cpu().numpy(),
                                     release=self.releases[3:, 1].cpu().numpy(), rate=self.rate)
             rounds.append(report)

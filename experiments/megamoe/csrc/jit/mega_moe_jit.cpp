@@ -351,11 +351,11 @@ extern "C" __schedmode__(1) __global__ __mix__(1, 2) void mega_moe_ep64_clock(
 
 void launch_ep64_jit(void* stream, void* base, const std::array<void*, 10>& tensors,
                      uint32_t rank, uint32_t batch, uint32_t epoch, float clamp, uint64_t ffts, bool replica, bool trace,
-                     bool detailed, bool host_fold)
+                     uint32_t words, bool host_fold)
 {
     EnsureMegaJit();
     std::string options = replica ? "#define DEEPEP_EP64_REPLICA 1\n" : "";
-    if (detailed) options += "#define DEEPEP_EP64_CORE_TRACE 1\n";
+    if (trace && words >= 128) options += "#define DEEPEP_EP64_CORE_TRACE " + std::to_string(words) + "\n";
     if (host_fold) options += "#define DEEPEP_EP64_HOST_FOLD 1\n";
     if (trace) options += "#define DEEPEP_EP64_TRACE 1\n";
     auto kernel = CompiledKernel("mega_moe_ep64_mxfp4", options + R"(

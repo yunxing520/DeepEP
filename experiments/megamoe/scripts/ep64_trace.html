@@ -178,7 +178,7 @@ el('lanes').onclick=event=>{inspect(event);pin(!locked)};
 window.addEventListener('resize',()=>{if(cores) selectTime(selection)});
 function show(name) {
     loadCores(data.cases[name]);
-    const {labels, frontier, ranks, p50, sample, measured, samples} = data.cases[name];
+    const {labels, colors, frontier, ranks, p50, sample, measured, samples} = data.cases[name];
     for (const button of el('cases').children) button.setAttribute('aria-pressed', button.value === name);
     const end = frontier.at(-1);
     const limit = Math.ceil(end/50)*50;
@@ -191,12 +191,12 @@ function show(name) {
         const blocks = labels.map((stage,i)=>{
             const start = values[i], stop = values[i+1];
             const detail = `${label} · ${stage}\n${us(start)} – ${us(stop)} µs · 耗时 ${us(stop-start)} µs`;
-            return `<i data-detail="${detail}" style="background:${data.colors[i]};left:${100*start/limit}%;width:${100*(stop-start)/limit}%"></i>`;
+            return `<i data-detail="${detail}" style="background:${colors[i]};left:${100*start/limit}%;width:${100*(stop-start)/limit}%"></i>`;
         });
         return `<div class="row"><span>${label}</span><div class="track">${blocks.join('')}</div><span>${us(values.at(-1))}</span></div>`;
     }
     el('front').innerHTML = bar(frontier,'全局');
-    el('key').innerHTML = labels.map((label,i)=>`<span><i style="background:${data.colors[i]}"></i>${label}　<b>${us(frontier[i+1]-frontier[i])}</b></span>`).join('');
+    el('key').innerHTML = labels.map((label,i)=>`<span><i style="background:${colors[i]}"></i>${label}　<b>${us(frontier[i+1]-frontier[i])}</b></span>`).join('');
     el('ranks').innerHTML = ranks.map((row,i)=> (i%16===0?`<div class="group">主机 ${i/16+1}</div>`:'') + bar(row, i)).join('');
 }
 for (const name of Object.keys(data.cases)) {

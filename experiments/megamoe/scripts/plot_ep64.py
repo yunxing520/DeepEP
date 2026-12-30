@@ -22,7 +22,13 @@ COLORS = ['#b9cfd6', '#156aa3', '#69aecb', '#138774', '#78c6a7', '#155d55',
           '#ea8a28', '#ffcd74', '#865dab', '#c2a6d8', '#283c70', '#ba4b61', '#716552']
 
 
-def load_case(folder):
+# W2 input GET overlaps W1 FC2, and W1 RoCE return overlaps W2 compute.
+WAVE_BOUNDARIES = [0, 1, 2, 3, 4, 5, 8, 10, 12, 43, 138, 140, 171, 144, 149, 145]
+WAVE_LABELS = LABELS[:6] + ['FC1 W1', 'FC2 + GET W2', 'Fold W1', 'FC1 W2', 'FC2 W2', 'Fold W2'] + LABELS[-3:]
+WAVE_COLORS = COLORS[:6] + COLORS[6:9] * 2 + COLORS[-3:]
+
+
+def load_case(folder, boundaries):
     reports = json.loads((folder / 'diagnostics.json').read_text())
     stamps, counters = [], []
     for rank in range(64):
@@ -33,10 +39,13 @@ def load_case(folder):
                 # Earlier traces grouped completion waits into the final fold.
                 if not vectors[:, :, 21].any():
                     vectors[:, :, 21] = vectors[:, :, 17]
-                if (vectors[:, :, BOUNDARIES] <= 0).any():
+                if (vectors[:, :, boundaries] <= 0).any():
                     raise ValueError(f'Missing AIV timestamps on rank {rank}')
-                rows.append((vectors[:, :, BOUNDARIES] - archive['release'][:, None, None]) / archive['rate'])
-                totals.append(vectors[:, :, 18:21])
+                rows.append((vectors[:, :, boundaries] - archive['release'][:, None, None]) / archive['rate'])
+                total = vectors[:, :, 18:21]
+                if boundaries == WAVE_BOUNDARIES:
+                    total = total + vectors[:, :, 146:149]
+                totals.append(total)
         stamps.append(np.concatenate(rows))
         counters.append(np.concatenate(totals))
     stamps = np.stack(stamps, axis=1)
@@ -51,12 +60,14 @@ def core_events(row, cube, host_fold, states):
     # Time values are ns from the release on this device. Each record holds
     # the interval end and an index into the shared activity dictionary.
     result = [int(row[0])]
+    waves = host_fold and len(row) == 256
+    prefix = ""
 
     def until(slot, name, kind):
         end = int(row[slot])
         if end < result[-1]:
             raise ValueError(f'Non-monotonic or missing timestamp {slot} for {name}')
-        state = states.setdefault((name, kind), len(states))
+        state = states.setdefault((prefix + name, kind), len(states))
         result.extend((state, end))
 
     if not cube:
@@ -86,31 +97,54 @@ def core_events(row, cube, host_fold, states):
         until(6, '拉取 MXFP4 行', 'transfer')
         until(30, '等待 GET 完成', 'wait')
         until(7, '复制重复命中', 'route')
-    until(38, '准备计算', 'control')
-    until(8, '等待 Dispatch 完成', 'sync')
-    for slot in range(48, 99, 3):
-        if not row[slot]:
-            break
-        until(slot, 'FC1 计算与发射' if cube else '激活准备', 'fc1' if cube else 'control')
-        until(slot + 1, '等待 AIV 释放缓冲' if cube else '等待 AIC 的 Gate / Up', 'pair')
-        until(slot + 2, 'FC1 与 FIX 写回' if cube else 'SwiGLU 与 H256 量化', 'fc1' if cube else 'activation')
-    if cube:
-        until(35, 'FC1 收尾', 'fc1')
-        until(9, '等待配对 AIV 收尾', 'pair')
-    else:
-        until(9, '激活收尾', 'control')
-    until(10, '等待 FC1 与量化同步', 'sync')
-    if cube:
-        for slot in range(100, 128):
+    for wave in range(2 if waves else 1):
+        if waves:
+            prefix = f'W{wave + 1} '
+            if wave:
+                row = row[128:]
+        until(38, '准备计算', 'control')
+        until(8, '等待 Dispatch 完成', 'sync')
+        for slot in range(48, 99, 3):
             if not row[slot]:
                 break
-            until(slot, 'FC2 分块计算', 'fc2')
-        until(11, 'FC2 收尾', 'fc2')
-    else:
-        until(11, '控制' if host_fold else '规划回传', 'control' if host_fold else 'route')
-    until(12, '等待 FC2 同步', 'sync')
+            until(slot, 'FC1 计算与发射' if cube else '激活准备', 'fc1' if cube else 'control')
+            until(slot + 1, '等待 AIV 释放缓冲' if cube else '等待 AIC 的 Gate / Up', 'pair')
+            until(slot + 2, 'FC1 与 FIX 写回' if cube else 'SwiGLU 与 H256 量化', 'fc1' if cube else 'activation')
+        if cube:
+            until(35, 'FC1 收尾', 'fc1')
+            until(9, '等待配对 AIV 收尾', 'pair')
+        else:
+            until(9, '激活收尾', 'control')
+        until(10, '等待 FC1 与量化同步', 'sync')
+        if cube:
+            for slot in range(100, 128):
+                if not row[slot]:
+                    break
+                until(slot, 'FC2 分块计算', 'fc2')
+            until(11, 'FC2 收尾', 'fc2')
+        elif waves and wave == 0:
+            until(132, '下一波路由', 'route')
+            until(157, '等待下一波直方图', 'sync')
+            until(133, '下一波计数', 'route')
+            until(134, '下一波 MXFP4 GET', 'transfer')
+            until(135, '发布下一波行号', 'route')
+            until(11, '下一波分发收尾', 'control')
+        else:
+            until(11, '控制' if host_fold else '规划回传', 'control' if host_fold else 'route')
+        until(12, '等待 FC2 同步', 'sync')
+        if waves and not cube:
+            until(36, '准备本机同步', 'control')
+            until(37, '等待本卡计算完成', 'sync')
+            until(32, '等待同机 FC2 就绪', 'wait')
+            until(13, '等待本机同步', 'sync')
+            until(34, '拉取 BF16 与主机聚合', 'fold')
+            until(14, '等待本机聚合', 'sync')
+            until(43, '提交 RoCE 回传', 'transfer')
+    prefix = ""
     if not cube:
-        if host_fold:
+        if waves:
+            until(15, '等待两波回传', 'wait')
+        elif host_fold:
             until(36, '交换 BF16 专家行', 'transfer')
             until(37, '等待本卡发送完成', 'sync')
             until(32, '本机贡献就绪握手', 'wait')
@@ -120,12 +154,13 @@ def core_events(row, cube, host_fold, states):
             until(13, '逐卡归并与 PUT', 'fold')
             until(31, '发送完成通知', 'transfer')
             until(32, '等待本机返回行', 'wait')
-        until(14, '等待本机回传同步', 'sync')
-        if row[33]:
-            until(33, 'RoCE 回传', 'transfer')
-            until(15, '等待远端回传', 'wait')
-        else:
-            until(15, '跳过回传发送', 'control')
+        if not waves:
+            until(14, '等待本机回传同步', 'sync')
+            if row[33]:
+                until(33, 'RoCE 回传', 'transfer')
+                until(15, '等待远端回传', 'wait')
+            else:
+                until(15, '跳过回传发送', 'control')
         until(16, '等待全部回传分片', 'sync')
         until(21, '最终归并', 'fold')
     until(17, '计算结束' if cube else '回收 CQ 与收尾', 'control' if cube else 'wait')
@@ -148,8 +183,13 @@ def core_sample(folder, sample, host_fold):
     return dict(states=list(states), ranks=ranks, replay=replay, call=call + reports['discarded_per_replay'])
 
 
-def draw(folder, pdf, timelines, labels):
-    stamps, counters, durations = load_case(folder)
+def draw(folder, pdf, timelines, labels, host_fold):
+    with np.load(folder / 'trace/rank_0/0.npz') as archive:
+        waves = host_fold and archive['cycles'].shape[-1] == 256
+    if waves:
+        labels = WAVE_LABELS
+    colors = WAVE_COLORS if waves else COLORS
+    stamps, counters, durations = load_case(folder, WAVE_BOUNDARIES if waves else BOUNDARIES)
     frontier = stamps.max(axis=(1, 2))
     elapsed = frontier[:, -1]
     # Choose a single measured invocation. Independent per-rank medians
@@ -160,22 +200,22 @@ def draw(folder, pdf, timelines, labels):
     latest = stamps[typical].max(axis=1)
     timelines[folder.name] = dict(p50=median, sample=typical, measured=float(durations[typical]),
                                    ranks=latest.round(3).tolist(), frontier=frontier[typical].round(3).tolist())
-    timelines[folder.name]['cores'] = core_sample(folder, typical, labels[8] == 'Host exchange')
+    timelines[folder.name].update(cores=core_sample(folder, typical, host_fold), labels=labels, colors=colors)
     stages = np.diff(frontier, axis=-1)
     fig, axes = plt.subplots(2, 1, figsize=(13, 8), gridspec_kw={'height_ratios': [1, 3]})
     title = folder.name.replace('p99_', 'P99 routing   /   BS ').replace('balanced_', 'Balanced   /   BS ')
     fig.suptitle(f'EP64    {title}', x=.075, y=.965, ha='left', fontsize=19, weight='bold')
-    fig.legend([Patch(color=c) for c in COLORS], labels, loc='upper left', ncol=7,
+    fig.legend([Patch(color=c) for c in colors], labels, loc='upper left', ncol=8 if waves else 7,
                frameon=False, bbox_to_anchor=(.067, .924), fontsize=10)
     ax = axes[0]
-    for start, value, color in zip(frontier[typical], stages[typical], COLORS):
+    for start, value, color in zip(frontier[typical], stages[typical], colors):
         ax.barh(0, value, left=start, height=.6, color=color)
     ax.text(elapsed[typical], 0, f'  {elapsed[typical]:.1f} µs', va='center')
     ax.set_yticks([0], ['P50 sample'])
     ax.set_xlim(0, elapsed[typical] * 1.14)
     ax.set_title(f'Last core to reach each stage across 64 ranks    /    {len(durations)} samples    /    P50 {median:.2f} µs', loc='left')
     ax = axes[1]
-    for i, color in enumerate(COLORS):
+    for i, color in enumerate(colors):
         ax.barh(np.arange(64), latest[:, i + 1] - latest[:, i], left=latest[:, i], height=.88, color=color)
     ax.set_title(f'P50 sample by rank    /    call {typical + 1} · {durations[typical]:.2f} µs', loc='left')
     ax.set_xlabel('Time from device release (µs)')
@@ -211,10 +251,11 @@ def main():
         cases = args.results.glob('*/diagnostics.json')
         for case in sorted(cases, key=lambda p: (int(p.parent.name.split('_')[-1]), p.parent.name)):
             labels = LABELS.copy()
-            if host_fold and int(case.parent.name.split('_')[-1]) >= 448:
+            use_host = host_fold and int(case.parent.name.split('_')[-1]) >= 448
+            if use_host:
                 labels[8:10] = ['Host exchange', 'Host fold']
-            report[case.parent.name] = draw(case.parent, pdf, timelines, labels)
-            timelines[case.parent.name].update(labels=labels, samples=report[case.parent.name]['samples'])
+            report[case.parent.name] = draw(case.parent, pdf, timelines, labels, use_host)
+            timelines[case.parent.name].update(samples=report[case.parent.name]['samples'])
     template = Path(__file__).with_name('ep64_trace.html').read_text()
     payload = json.dumps(dict(colors=COLORS, cases=timelines), allow_nan=False, ensure_ascii=False, separators=(',', ':'))
     (args.results / 'timeline.json').write_text(payload)

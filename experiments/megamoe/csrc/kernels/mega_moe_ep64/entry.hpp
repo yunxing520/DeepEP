@@ -131,10 +131,6 @@ struct Router : Gateway {
         const uint32_t row = e * Pitch + hist.GetValue(e);
         if (row >= (e + 1) * Pitch || used >= MaxSlots) trap();
         hist.SetValue(e, hist.GetValue(e) + 1);
-        if constexpr (HostFold) {
-            routes.SetValue(used++, (row << RowShift) | (source << SlotBits) | j);
-            return;
-        }
         // Keep equal-token hits contiguous in local expert order, just
         // like the FP32 index_add loop in ep_combine_fold_golden.
         uint32_t pos = used++;
@@ -160,25 +156,18 @@ struct Router : Gateway {
         auto coeff = ub<float>(WeightsUB, MaxSlots);
         auto token = ub<uint32_t>(65536, MaxSlots);
         uint32_t begin[(World + Vectors - 1) / Vectors] = {};
-        if constexpr (!HostFold) {
-            for (uint32_t source = worker; source < World; source += Vectors) {
-                const auto route = localRoute(rank, source);
-                fetch(route, route.metadata, route.input + batch * (TokenBytes - RouteBytes), batch * RouteBytes);
-            }
+        for (uint32_t source = worker; source < World; source += Vectors) {
+            const auto route = localRoute(rank, source);
+            fetch(route, route.metadata, route.input + batch * (TokenBytes - RouteBytes), batch * RouteBytes);
         }
         for (uint32_t source = worker; source < World; source += Vectors) {
             const auto route = localRoute(rank, source);
             fence<HardEvent::S_MTE2>();
-            if constexpr (HostFold) {
-                auto* meta = peerBase(route.peer) + route.input + batch * PayloadBytes;
-                DataCopy(ids, gm<uint32_t>(meta), batch * TopK);
-            } else {
-                trace.event(39 + 2 * (source / Vectors));
-                drain(route);
-                trace.event(40 + 2 * (source / Vectors));
-                DataCopy(ids, gm<uint32_t>(base + route.metadata), batch * TopK);
-                DataCopy(weights, gm<float>(base + route.metadata + batch * TopK * 4), batch * TopK);
-            }
+            trace.event(39 + 2 * (source / Vectors));
+            drain(route);
+            trace.event(40 + 2 * (source / Vectors));
+            DataCopy(ids, gm<uint32_t>(base + route.metadata), batch * TopK);
+            DataCopy(weights, gm<float>(base + route.metadata + batch * TopK * 4), batch * TopK);
             fence<HardEvent::MTE2_S>();
             begin[source / Vectors] = used;
             for (uint32_t i = 0; i < 16; ++i) hist.SetValue(i, 0);
@@ -282,31 +271,6 @@ struct Router : Gateway {
                 else for (uint32_t s = 0; s < source; ++s) prefix += hist.GetValue(s * 16 + e);
                 offsets.SetValue(e, prefix);
             }
-            if constexpr (HostFold) {
-                // Collect scattered rows with a single pair of fences per tile.
-                auto stage = ub<uint8_t>(49152, 64 * PayloadBytes);
-                auto* input = peerBase(route.peer) + route.input;
-                for (uint32_t start = begin[source / Vectors]; start < end; start += 64) {
-                    const uint32_t count = end - start < 64 ? end - start : 64;
-                    for (uint32_t j = 0; j < count; ++j) {
-                        const uint32_t record = routes.GetValue(start + j);
-                        const uint32_t local = record >> RowShift;
-                        const uint32_t row = offsets.GetValue(local / Pitch) + local % Pitch;
-                        if (row >= Rows) trap();
-                        const uint32_t key = record & ((1U << RowShift) - 1);
-                        routes.SetValue(start + j, key | (row << RowShift));
-                        const uint32_t t = (key % MaxSlots) / TopK;
-                        DataCopy(stage[j * PayloadBytes], gm<uint8_t>(input + t * PayloadBytes), PayloadBytes);
-                    }
-                    fence<HardEvent::MTE2_MTE3>();
-                    for (uint32_t j = 0; j < count; ++j) {
-                        const uint32_t row = routes.GetValue(start + j) >> RowShift;
-                        DataCopy(gm<uint8_t>(base + Dispatch + row * PayloadBytes), stage[j * PayloadBytes], PayloadBytes);
-                    }
-                    fence<HardEvent::MTE3_MTE2>();
-                }
-                continue;
-            }
             uint32_t prevToken = MaxBatch, prevRow = 0;
             for (uint32_t i = begin[source / Vectors]; i < end; ++i) {
                 const uint32_t record = routes.GetValue(i);
@@ -332,10 +296,8 @@ struct Router : Gateway {
         }
         // All remote GETs must complete before the mixed-core GMM1 barrier.
         trace.mark(6);
-        if constexpr (!HostFold) {
-            for (uint32_t source = worker; source < World; source += Vectors)
-                drain(localRoute(rank, source));
-        }
+        for (uint32_t source = worker; source < World; source += Vectors)
+            drain(localRoute(rank, source));
         trace.event(30);
         for (uint32_t i = 0; i < copies; ++i) {
             const uint32_t pair = duplicates.GetValue(i);
@@ -441,99 +403,214 @@ struct Router : Gateway {
         trace.counter(20, rows);
     }
 
-    // Each expert has a unique (source host, token, top-k position) in its
-    // gateway. Preserve BF16 until all contributions on this host are present.
-    __aicore__ inline void sendHostRows() const
+    // Partition the flattened source token stream evenly over all 56 AIVs.
+    // A worker spans at most two sources, and always owns whole TopK rows.
+    __aicore__ inline uint32_t waveHost(uint32_t wave, uint32_t index) const
     {
-        auto routes = ub<uint32_t>(RoutesUB, MaxSlots);
-        constexpr uint32_t tileRows = 16;
-        auto stage = ub<bfloat16_t>(32768, tileRows * H);
-        for (uint32_t start = 0; start < used; start += tileRows) {
-            const uint32_t count = used - start < tileRows ? used - start : tileRows;
-            for (uint32_t j = 0; j < count; ++j) {
-                const uint32_t row = routes.GetValue(start + j) >> RowShift;
-                DataCopy(stage[j * H], gm<bfloat16_t>(base + Down + row * H * 2), H);
+        return host() ^ ((1 + 2 * wave + index) % Hosts);
+    }
+
+    __aicore__ inline void dispatchWave(uint32_t wave) const
+    {
+        const StageTrace marks = wave ? trace.nextWave() : trace;
+        const uint32_t first = worker * 2 * Lanes * batch / Vectors;
+        const uint32_t end = (worker + 1) * 2 * Lanes * batch / Vectors;
+        const uint32_t length = end - first;
+        const uint32_t split = batch - first % batch;
+        auto ids = ub<uint32_t>(0, MaxSlots);
+        auto hits = ub<int32_t>(16384, MaxSlots);
+        auto size = ub<int32_t>(32768, 8);
+        auto hist = ub<uint32_t>(33280, World * 16);
+        auto prefixes = ub<uint32_t>(37376, 64);
+        auto index = ub<uint32_t>(38912, MaxSlots);
+        auto stage = ub<uint8_t>(65536, 64 * PayloadBytes);
+        uint64_t inputs[2] = {}, maps[2] = {};
+        for (uint32_t start = first; start < end;) {
+            const uint32_t remote = waveHost(wave, start / (batch * Lanes));
+            const uint32_t peer = host() * Lanes + start / batch % Lanes;
+            const uint32_t t = start % batch;
+            const uint32_t rows = batch - t < end - start ? batch - t : end - start;
+            auto* peerPtr = peerBase(peer);
+            auto* src = peerPtr + Inputs + remote * InputBytes;
+            inputs[start != first] = reinterpret_cast<uint64_t>(src + t * PayloadBytes);
+            maps[start != first] = reinterpret_cast<uint64_t>(peerPtr + Metadata +
+                (remote * Lanes + lane()) * MetadataStride + t * TopK * 4);
+            DataCopy(ids[(start - first) * TopK], gm<uint32_t>(src + batch * PayloadBytes + t * TopK * 4), rows * TopK);
+            start += rows;
+        }
+        fence<HardEvent::MTE2_V>();
+        asc_vf_call<compactRoutes>(reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),
+                                   reinterpret_cast<__ubuf__ int32_t*>(hits.GetPhyAddr()),
+                                   reinterpret_cast<__ubuf__ int32_t*>(size.GetPhyAddr()), length * TopK, rank * Experts);
+        fence<HardEvent::V_S>();
+        for (uint32_t i = 0; i < 16; ++i) hist.SetValue(i, 0);
+        const uint32_t n = size.GetValue(0);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t j = hits.GetValue(i);
+            const uint32_t e = ids.GetValue(j) % Experts;
+            hist.SetValue(e, hist.GetValue(e) + 1);
+        }
+        fence<HardEvent::S_MTE3>();
+        DataCopy(gm<uint32_t>(base + Histogram + worker * 64), hist, 16);
+        PipeBarrier<PIPE_ALL>();
+        marks.mark(4);
+        SyncAll<true>();
+        marks.event(29);
+        DataCopy(hist, gm<uint32_t>(base + Histogram), Vectors * 16);
+        fence<HardEvent::MTE2_S>();
+        for (uint32_t i = Vectors * 16; i < World * 16; ++i) hist.SetValue(i, 0);
+        fence<HardEvent::S_V>();
+        asc_vf_call<rankPrefixes>(reinterpret_cast<__ubuf__ uint32_t*>(hist.GetPhyAddr()),
+                                  reinterpret_cast<__ubuf__ uint32_t*>(prefixes.GetPhyAddr()), worker);
+        fence<HardEvent::V_S>();
+        uint32_t baseRow = 0;
+        for (uint32_t e = 0; e < Experts; ++e) {
+            const uint32_t rows = prefixes.GetValue(e * 3);
+            hist.SetValue(e, rows);
+            hist.SetValue(16 + e, baseRow + prefixes.GetValue(e * 3 + 1));
+            baseRow += (rows + 15) / 16 * 16;
+        }
+        if (baseRow > Rows) trap();
+        if (worker == 0) {
+            fence<HardEvent::S_MTE3>();
+            DataCopy(gm<uint32_t>(base + WaveCounts + wave * 64), hist, 16);
+        }
+        marks.mark(5);
+        for (uint32_t start = 0; start < n; start += 64) {
+            const uint32_t count = n - start < 64 ? n - start : 64;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t j = hits.GetValue(start + i);
+                const uint32_t e = ids.GetValue(j) % Experts;
+                const uint32_t row = hist.GetValue(16 + e);
+                hist.SetValue(16 + e, row + 1);
+                index.SetValue(j, row);
+                const uint32_t t = j / TopK;
+                auto* src = reinterpret_cast<GM_ADDR>(t < split ? inputs[0] + t * PayloadBytes :
+                                                        inputs[1] + (t - split) * PayloadBytes);
+                DataCopy(stage[i * PayloadBytes], gm<uint8_t>(src), PayloadBytes);
             }
             fence<HardEvent::MTE2_MTE3>();
-            for (uint32_t j = 0; j < count; ++j) {
-                const uint32_t key = routes.GetValue(start + j) & ((1U << RowShift) - 1);
-                const uint32_t source = key >> SlotBits;
-                const uint32_t slot = source / Lanes * MaxSlots + key % MaxSlots;
-                auto* dst = peerBase(localRoute(rank, source).peer) + HostPartials + slot * H * 2;
-                DataCopy(gm<bfloat16_t>(dst), stage[j * H], H);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t row = index.GetValue(hits.GetValue(start + i));
+                DataCopy(gm<uint8_t>(base + Dispatch + row * PayloadBytes), stage[i * PayloadBytes], PayloadBytes);
             }
             fence<HardEvent::MTE3_MTE2>();
         }
+        marks.mark(6);
+        // Only the expert that owns a particular TopK position will be
+        // queried. Publish the inverse row map while FC2 is still pending.
+        fence<HardEvent::S_MTE3>();
+        DataCopy(gm<uint32_t>(reinterpret_cast<GM_ADDR>(maps[0])), index, (length < split ? length : split) * TopK);
+        if (length > split) DataCopy(gm<uint32_t>(reinterpret_cast<GM_ADDR>(maps[1])), index[split * TopK], (length - split) * TopK);
         PipeBarrier<PIPE_ALL>();
+        marks.event(30);
+        marks.mark(7);
+        marks.counter(18, n);
+    }
+
+    __aicore__ inline void foldWave(uint32_t wave) const
+    {
         trace.event(36);
         SyncAll<true>();
         trace.event(37);
         if (worker < Lanes && worker != lane()) {
-            const auto route = localRoute(rank, worker);
+            const auto route = localRoute(rank, worker + wave * Lanes);
             signal(route, route.commit);
             RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + route.wait), epoch, route.peer);
         }
         trace.event(32);
         SyncAll<true>();
-    }
-
-    __aicore__ inline void foldHostRows() const
-    {
-        auto ids = ub<uint32_t>(0, MaxSlots);
-        auto weights = ub<float>(16384, MaxSlots);
-        auto rows = ub<bfloat16_t>(32768, TopK * H);
-        auto sum = ub<float>(98304, H + 64);
-        auto coeff = ub<float>(116736, TopK);
-        auto packet = ub<uint8_t>(118784, PacketBytes);
+        trace.mark(13);
+        const uint32_t rowBase = wave ? SecondDown : Down;
+        uint64_t peers[Lanes];
+        for (uint32_t i = 0; i < Lanes; ++i) peers[i] = reinterpret_cast<uint64_t>(peerBase(host() * Lanes + i) + rowBase);
+        const uint32_t first = batch * worker / Vectors;
+        const uint32_t end = batch * (worker + 1) / Vectors;
+        const uint32_t entries = (end - first) * TopK;
+        auto ids = ub<uint32_t>(0, 128);
+        auto weights = ub<float>(512, 128);
+        auto map = ub<uint32_t>(1024, Lanes * 128);
+        auto coeff = ub<float>(12288, 128);
+        auto sum = ub<float>(16384, H + 64);
+        auto packet = ub<uint8_t>(36864, PacketBytes);
+        auto rows = ub<bfloat16_t>(49152, 24 * H);
         auto* acc = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
         auto* payload = reinterpret_cast<__ubuf__ int8_t*>(packet.GetPhyAddr());
-        for (uint32_t source = 0; source < Hosts; ++source) {
+        for (uint32_t part = 0; part < 2; ++part) {
+            const uint32_t source = waveHost(wave, part);
             auto* meta = base + Inputs + source * InputBytes + batch * PayloadBytes;
-            const uint32_t first = batch * worker / Vectors;
-            const uint32_t end = batch * (worker + 1) / Vectors;
             fence<HardEvent::S_MTE2>();
-            DataCopy(ids, gm<uint32_t>(meta + first * TopK * 4), (end - first) * TopK);
-            DataCopy(weights, gm<float>(meta + (batch + first) * TopK * 4), (end - first) * TopK);
+            DataCopy(ids, gm<uint32_t>(meta + first * TopK * 4), entries);
+            DataCopy(weights, gm<float>(meta + (batch + first) * TopK * 4), entries);
+            auto* maps = base + Metadata + source * Lanes * MetadataStride + first * TopK * 4;
+            DataCopy(map, gm<uint32_t>(maps), DataCopyParams{Lanes, static_cast<uint16_t>(entries / 8),
+                     static_cast<uint16_t>(MetadataStride / 32 - entries / 8), 0});
             fence<HardEvent::MTE2_S>();
-            for (uint32_t t = first; t < end; ++t) {
-                uint16_t count = 0;
-                for (uint32_t j = 0; j < TopK; ++j) {
-                    const uint32_t index = (t - first) * TopK + j;
-                    if (ids.GetValue(index) / (Experts * Lanes) != host()) continue;
-                    const uint32_t slot = source * MaxSlots + t * TopK + j;
-                    DataCopy(rows[count * H], gm<bfloat16_t>(base + HostPartials + slot * H * 2), H);
-                    coeff.SetValue(count++, weights.GetValue(index));
+            for (uint32_t start = first; start < end;) {
+                uint32_t t = start, count = 0;
+                uint16_t offsets[12] = {};
+                while (t < end && count <= 24 - TopK) {
+                    for (uint32_t j = 0; j < TopK; ++j) {
+                        const uint32_t index = (t - first) * TopK + j;
+                        const uint32_t owner = ids.GetValue(index) / Experts;
+                        if (owner / Lanes != host()) continue;
+                        const uint32_t laneId = owner % Lanes;
+                        const uint32_t row = map.GetValue(laneId * entries + index);
+                        DataCopy(rows[count * H], gm<bfloat16_t>(reinterpret_cast<GM_ADDR>(peers[laneId]) + row * H * 2), H);
+                        coeff.SetValue(count++, weights.GetValue(index));
+                    }
+                    offsets[++t - start] = count;
                 }
                 fence<HardEvent::MTE2_V>();
                 fence<HardEvent::S_V>();
-                if (count) {
-                    asc_vf_call<foldPeak>(reinterpret_cast<__ubuf__ bfloat16_t*>(rows.GetPhyAddr()),
-                                          reinterpret_cast<__ubuf__ float*>(coeff.GetPhyAddr()), count, acc);
-                    PipeBarrier<PIPE_V>();
-                    asc_vf_call<encode>(acc, payload);
-                } else {
-                    auto zero = ub<int32_t>(118784, PacketBytes / 4);
-                    Duplicate(zero, int32_t(0), PacketBytes / 4);
+                for (uint32_t i = 0; i < t - start; ++i) {
+                    const uint16_t offset = offsets[i], size = offsets[i + 1] - offset;
+                    if (size) {
+                        asc_vf_call<foldPeak>(reinterpret_cast<__ubuf__ bfloat16_t*>(rows.GetPhyAddr()) + offset * H,
+                                              reinterpret_cast<__ubuf__ float*>(coeff.GetPhyAddr()) + offset, size, acc);
+                        PipeBarrier<PIPE_V>();
+                        asc_vf_call<encode>(acc, payload);
+                    } else {
+                        auto zero = ub<int32_t>(36864, PacketBytes / 4);
+                        Duplicate(zero, int32_t(0), PacketBytes / 4);
+                    }
+                    fence<HardEvent::V_MTE3>();
+                    const uint32_t slot = source * MaxBatch + start + i;
+                    DataCopy(gm<uint8_t>(base + HostSend + slot * PacketBytes), packet, PacketBytes);
+                    fence<HardEvent::MTE3_V>();
                 }
                 fence<HardEvent::V_S>();
                 fence<HardEvent::V_MTE2>();
-                fence<HardEvent::V_MTE3>();
-                DataCopy(gm<uint8_t>(base + HostSend + (source * MaxBatch + t) * PacketBytes), packet, PacketBytes);
-                fence<HardEvent::MTE3_V>();
+                start = t;
             }
         }
         PipeBarrier<PIPE_ALL>();
         trace.event(34);
         SyncAll<true>();
+        trace.mark(14);
+        exchange<true>(0, wave);
+        trace.event(43);
     }
 
-    __aicore__ inline void combineHosts(GM_ADDR output) const
+    __aicore__ inline void finishWaves(GM_ADDR output, GM_ADDR counts) const
     {
-        sendHostRows();
-        trace.mark(13);
-        foldHostRows();
-        trace.mark(14);
-        exchange<true>();
+        if (worker == 0) {
+            auto totals = ub<uint32_t>(4096, 32);
+            DataCopy(totals, gm<uint32_t>(base + WaveCounts), 32);
+            fence<HardEvent::MTE2_S>();
+            for (uint32_t e = 0; e < 16; ++e)
+                totals.SetValue(e, e < Experts ? totals.GetValue(e) + totals.GetValue(16 + e) : 0);
+            fence<HardEvent::S_MTE3>();
+            DataCopy(gm<uint32_t>(counts), totals, 16);
+        }
+        const uint32_t remote = worker / Stripes;
+        if (remote < Hosts && remote != host()) {
+            const uint32_t stripe = worker % Stripes;
+            auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
+            const auto packet = transfer(true, host(), remote, stripe, batch, 0);
+            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
+                           epoch, remote * Lanes + lane(), scratch, stripe + 1);
+        }
         trace.mark(15);
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
@@ -659,8 +736,54 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
     }
     Router router{{base, rank, batch, epoch, static_cast<uint32_t>(GetBlockIdx()), trace}};
     router.publish(x, xScale, ids, weights);
-    router.dispatch(counts);
+    if constexpr (HostFold) router.dispatchWave(0);
+    else router.dispatch(counts);
 #endif
+    if constexpr (HostFold) {
+        // FC2 consumes Hidden, freeing Dispatch for the next wave. Return
+        // writes run on independent QPs while the second wave computes.
+        for (uint32_t wave = 0; wave < 2; ++wave) {
+            if (wave) {
+                trace = trace.nextWave();
+#ifdef __DAV_C310_VEC__
+                router.trace = trace;
+#endif
+            }
+            auto* sizes = base + WaveCounts + wave * 64;
+            trace.event(38);
+            rendezvous();
+            trace.mark(8);
+#ifdef __DAV_C310_CUBE__
+            groupedGemm<H, 2 * I>(base + Dispatch, base + Dispatch + CodeBytes,
+                                  w1, meta1, nullptr, batch, sizes, trace);
+#elif defined(__DAV_C310_VEC__)
+            router.activate(clamp, sizes);
+#endif
+            trace.mark(9);
+            rendezvous();
+            trace.mark(10);
+#ifdef __DAV_C310_CUBE__
+            groupedGemm<I, H>(base + Hidden, base + HiddenScale, w2, meta2,
+                              base + (wave ? SecondDown : Down), batch, sizes, trace);
+#elif defined(__DAV_C310_VEC__)
+            if (wave == 0) router.dispatchWave(1);
+#endif
+            trace.mark(11);
+            rendezvous();
+            trace.mark(12);
+#ifdef __DAV_C310_VEC__
+            router.foldWave(wave);
+#endif
+        }
+#ifdef __DAV_C310_VEC__
+        router.finishWaves(output, counts);
+        trace.mark(21);
+        router.retire();
+#endif
+        PipeBarrier<PIPE_ALL>();
+        trace.mark(17);
+        return;
+    }
     trace.event(38);
     rendezvous();
     trace.mark(8);
@@ -676,14 +799,13 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
 #ifdef __DAV_C310_CUBE__
     groupedGemm<I, H>(base + Hidden, base + HiddenScale, w2, meta2, base + Down, batch, counts, trace);
 #elif defined(__DAV_C310_VEC__)
-    const uint32_t packetCount = HostFold ? 0 : router.planReturns();
+    const uint32_t packetCount = router.planReturns();
 #endif
     trace.mark(11);
     rendezvous();
     trace.mark(12);
 #ifdef __DAV_C310_VEC__
-    if constexpr (HostFold) router.combineHosts(output);
-    else router.combine(output, packetCount);
+    router.combine(output, packetCount);
     trace.mark(21);
     if constexpr (Replica) router.retire();
 #endif

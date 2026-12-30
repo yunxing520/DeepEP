@@ -9,13 +9,19 @@ using namespace AscendC;
 // Trace rows follow the 16 int32 count entries in a separate diagnostic launch.
 // No global stores, clock reads or extra barriers in the timing binary.
 #ifdef DEEPEP_EP64_CORE_TRACE
-constexpr uint32_t TraceWords = 128;
+constexpr uint32_t TraceWords = DEEPEP_EP64_CORE_TRACE;
 #else
 constexpr uint32_t TraceWords = 24;
 #endif
 
 struct StageTrace {
     __gm__ uint64_t* row;
+
+    __aicore__ inline StageTrace nextWave() const
+    {
+        if constexpr (TraceWords == 256) return {row + 128};
+        return *this;
+    }
 
     __aicore__ inline void mark(uint32_t index) const
     {
@@ -125,19 +131,23 @@ struct Gateway {
     // A rank is the gateway for its device index on each of the other three
     // hosts. One AIV owns a (peer, QP) pair through PUT, commit and CQ drain.
     template<bool Return>
-    __aicore__ inline void exchange(uint32_t packets = 0) const
+    __aicore__ inline void exchange(uint32_t packets = 0, uint32_t wave = 0) const
     {
         const uint32_t remote = worker / Stripes;
         if (remote >= Hosts || remote == host()) return;
         const uint32_t peer = remote * Lanes + lane(), stripe = worker % Stripes;
         if (stripe >= activeStripes(batch)) return;
         if (Return && stripe * stripeTokens(batch) >= batch) return;
+        // Pair each remote transfer with its reciprocal. XOR distances 1
+        // and 2 form the first wave, distance 3 and the local host the second.
+        if (HostFold && Return && ((remote ^ host()) == 3) != (wave == 1)) return;
         const auto packet = transfer(Return, host(), remote, stripe, batch, packets);
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
         RocePutBytes(base + packet.dst, base + packet.src, packet.bytes, peer, scratch, stripe + 1);
         RocePublishCommit(base + packet.commit, base + Sequence, peer, scratch, stripe + 1);
         if constexpr (!Replica) RoceFinishOutstanding(peer, scratch, stripe + 1);
         trace.event(Return ? 33 : 25);
+        if constexpr (HostFold && Return) return;
         RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
                        epoch, peer, scratch, stripe + 1);
     }

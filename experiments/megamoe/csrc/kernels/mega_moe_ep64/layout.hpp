@@ -136,12 +136,13 @@ constexpr uint32_t Returned = Inputs + Hosts * InputBytes;
 constexpr uint32_t Inbox = Returned + Hosts * PartialBytes;
 constexpr uint32_t Send = Inbox + Hosts * PartialBytes;
 constexpr uint32_t Dispatch = Send + Rows * PacketBytes;
-// Host folding reuses the two rank packet regions for raw BF16 expert rows.
-// Only one packet per token and host is needed on either side of RoCE.
-constexpr uint32_t HostPartials = Returned;
+// Each wave owns its BF16 result until every gateway finishes its reads.
+constexpr uint32_t SecondDown = Returned;
+constexpr uint32_t WaveCounts = Inbox;
 constexpr uint32_t HostSend = Send;
 constexpr uint32_t HostInbox = HostSend + Hosts * MaxBatch * PacketBytes;
-static_assert(HostPartials + Hosts * MaxSlots * H * 2 <= HostSend);
+static_assert(SecondDown + Rows * H * 2 <= WaveCounts);
+static_assert(WaveCounts + 128 <= HostSend);
 static_assert(!HostFold || HostInbox + Hosts * MaxBatch * PacketBytes <= Dispatch);
 constexpr uint32_t DispatchScale = Dispatch + Rows * H / 2;
 constexpr uint32_t Hidden = DispatchScale + Rows * ScaleBytes;
