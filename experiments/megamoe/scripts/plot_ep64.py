@@ -172,6 +172,8 @@ def core_events(row, cube, host_fold, states):
                 if not sliced:
                     gather(3)
             phases = 3 if sliced and activation and row[141] else 2
+            first_page = row
+            last_get = 1 if phases == 3 and row[15] > row[141] else 0
             for index in range(phases):
                 prefix = f'W{index + 1} '
                 if activation:
@@ -197,10 +199,10 @@ def core_events(row, cube, host_fold, states):
                     else:
                         until(19, '规划回传' if not index else '等待 FC2 与本机通知',
                               'route' if not index else 'wait')
-                if not index:
-                    if sliced and activation:
-                        gather(3)
-                    row = row[128:]
+                if sliced and activation and index == last_get:
+                    row = first_page
+                    gather(3)
+                row = first_page[128:]
             prefix = ''
             if sliced:
                 if activation:

@@ -1209,11 +1209,15 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.planSource(0);
             router.activate(clamp, nullptr, {base, epoch, 0});
             trace.mark(19);
-            // DrainedCredit has returned both UB slots. The final gather
-            // may now overlap the first remote fold on AIV1.
-            router.gatherSource(3);
-            router.planSource(3);
             for (uint32_t index = 1; index < DownPhases; ++index) {
+                // The independent middle activation can start immediately.
+                // Reuse its released pair buffers for the final GET while
+                // AICs execute the middle down projection.
+                if (index + 1 == DownPhases) {
+                    router.trace = trace;
+                    router.gatherSource(3);
+                    router.planSource(3);
+                }
                 router.trace = trace.nextWave(index);
                 router.announceMaps(index);
                 router.trace.event(16 + index);
