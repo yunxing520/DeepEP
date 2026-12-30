@@ -558,6 +558,11 @@ struct Router : Gateway {
         trace.event(32);
         SyncAll<true>();
         trace.mark(13);
+        foldPeers(wave, packets, 1, wave == 0 ? Hosts - 1 : Hosts);
+    }
+
+    __aicore__ inline void foldPeers(uint32_t wave, uint32_t packets, uint32_t beginPart, uint32_t endPart) const
+    {
         const uint32_t rowBase = wave ? SecondDown : Down;
         uint64_t peers[Lanes];
         for (uint32_t i = 0; i < Lanes; ++i) peers[i] = reinterpret_cast<uint64_t>(peerBase(host() * Lanes + i) + rowBase);
@@ -576,7 +581,7 @@ struct Router : Gateway {
         static_assert(rowOffset + 2 * chunkRows * H * sizeof(bfloat16_t) <= 248 * 1024);
         auto sum = ub<float>(16384, H + 64);
         auto* acc = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
-        for (uint32_t part = 1; part <= Hosts; ++part) {
+        for (uint32_t part = beginPart; part <= endPart; ++part) {
             const uint32_t source = (host() + part) % Hosts;
             auto* meta = base + Inputs + source * InputBytes + wave * half * TokenBytes + half * PayloadBytes;
             fence<HardEvent::S_MTE2>();
@@ -659,7 +664,7 @@ struct Router : Gateway {
             }
         }
         PipeBarrier<PIPE_ALL>();
-        trace.event(47);
+        if (beginPart == 1) trace.event(47);
     }
 
     __aicore__ inline void finishWaves(GM_ADDR output, GM_ADDR counts) const
@@ -849,6 +854,11 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
                 router.dispatchWave(1);
             }
             const uint32_t packets = router.planWave(wave);
+            if (wave == 1) {
+                trace.event(39);
+                router.foldPeers(0, 0, Hosts, Hosts);
+                trace.event(40);
+            }
 #endif
             trace.mark(11);
             rendezvous();

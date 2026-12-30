@@ -136,6 +136,10 @@ def core_events(row, cube, host_fold, states):
             until(134, '下一波 MXFP4 GET', 'transfer')
             until(135, '发布下一波行号', 'route')
             until(11, '分发收尾与回传规划', 'route')
+        elif waves and row[39]:
+            until(39, '规划第二波回传', 'route')
+            until(40, '与 FC2 并行的第一波本机归并', 'fold')
+            until(11, '本机归并收尾', 'control')
         else:
             until(11, '规划回传', 'route')
         until(12, '等待 FC2 同步', 'sync')
