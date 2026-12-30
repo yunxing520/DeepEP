@@ -8,11 +8,13 @@ constexpr uint32_t Cubes = 28, Vectors = Cubes * 2, Stripes = 8;
 constexpr uint32_t RemoteHosts = Hosts - 1;
 constexpr uint32_t FirstStripes = 2;
 constexpr uint32_t LaunchStripes = 2;
-constexpr uint32_t TailStripes = (Stripes - FirstStripes) / 2;
+constexpr uint32_t MiddleStripes = (Stripes - FirstStripes + 1) / 2;
+constexpr uint32_t TailStripes = Stripes - FirstStripes - MiddleStripes;
 constexpr uint32_t DownPhases = 2;
 constexpr uint32_t MaxFoldParts = 2 * ((Cubes + 2 * RemoteHosts - 1) / (2 * RemoteHosts));
-static_assert(FirstStripes == 2 || FirstStripes == 4);
-static_assert(LaunchStripes == 2 || LaunchStripes == 4 || LaunchStripes == Stripes);
+static_assert(FirstStripes >= 2 && FirstStripes <= 4);
+static_assert(MiddleStripes >= 2 && TailStripes >= 2);
+static_assert(LaunchStripes > 0 && LaunchStripes <= FirstStripes + MiddleStripes);
 static_assert(RemoteHosts * Stripes <= Cubes);
 static_assert(MaxFoldParts + 1 < 16);  // One 64-byte cut table includes the packet count.
 constexpr uint32_t H = 4096, I = 1536, TopK = 8;

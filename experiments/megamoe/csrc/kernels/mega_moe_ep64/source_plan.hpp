@@ -101,7 +101,8 @@ EP64_INLINE constexpr Segment segmentFor(uint32_t group)
 {
     if (group == 0) return {0, Stripes};
     if (group == 1) return {0, FirstStripes * RemoteHosts};
-    return {(FirstStripes + (group - 2) * TailStripes) * RemoteHosts, TailStripes * RemoteHosts};
+    if (group == 2) return {FirstStripes * RemoteHosts, MiddleStripes * RemoteHosts};
+    return {(FirstStripes + MiddleStripes) * RemoteHosts, TailStripes * RemoteHosts};
 }
 
 struct Slice {
