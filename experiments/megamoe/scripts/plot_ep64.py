@@ -190,6 +190,10 @@ def core_events(row, cube, host_fold, states):
                 for group, slot in ((1, 20), (2, 24), (3, 25)):
                     if activation and group == 1:
                         continue
+                    if group == 2 and row[27] and not activation:
+                        prefix = '本机 '
+                        fold_detail(0)
+                        until(27, '发布本机部分结果', 'fold')
                     prefix = f'分段 {group} '
                     if activation and group == 3 and row[26]:
                         until(26, '等待 FC2 与本机通知', 'wait')
@@ -204,10 +208,11 @@ def core_events(row, cube, host_fold, states):
                                 until(32 + window, f'提交回传块 {window}', 'transfer')
                         until(101 + group * 2, '回传 PUT 提交完成', 'transfer')
                     until(slot, '归并与发布', 'fold')
-                prefix = '本机 '
-                fold_detail(0)
+                if activation or not row[27]:
+                    prefix = '本机 '
+                    fold_detail(0)
                 prefix = ''
-                until(16, '本机归并', 'fold')
+                until(16, '归并收尾' if row[27] else '本机归并', 'fold')
                 for g in (1, 2, 3):
                     until(110 + g, f'等待远端 G{g} 回传', 'wait')
             elif row[24]:

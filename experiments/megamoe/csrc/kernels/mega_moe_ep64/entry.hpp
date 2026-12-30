@@ -1144,12 +1144,18 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.foldSource(1, firstReady);
         }
         router.trace.mark(20);
-        // Let G2 drain during G3, then cover the last PUTs with local work.
+        // Odd AIVs have W1 results while the paired AIVs still run W2.
+        // They own only nonzero parts of local stripes, so none can wait
+        // for the final publisher before contributing to remote stripes.
+        if (router.worker % 2) {
+            router.foldSource(0, firstReady);
+            router.trace.event(27);
+        }
         router.foldSource(2, secondReady);
         router.trace.event(24);
         router.foldSource(3, secondReady);
         router.trace.event(25);
-        router.foldSource(0, firstReady);
+        if (router.worker % 2 == 0) router.foldSource(0, firstReady);
         router.trace.mark(16);
         router.finishSources(output, counts);
 #endif
