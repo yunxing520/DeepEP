@@ -107,7 +107,9 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
             auto tb = GetTile(b, tla::MakeCoord(0, col), tla::MakeShape(K, Rotation));
             auto tsb = GetTile(sb, tla::MakeCoord(0, col), tla::MakeShape(K / 32, Rotation));
             if constexpr (first) {
-                PairDestination dst{block.count, (job / Cubes) % 2, half * Rotation};
+                // In the host-fold pipeline AIV1 runs the other wave.
+                const uint32_t target = HostFold ? 0 : (job / Cubes) % 2;
+                PairDestination dst{block.count, target, half * Rotation};
 #ifdef DEEPEP_EP64_CORE_TRACE
                 dst.trace = trace;
                 dst.tile = job / Cubes;

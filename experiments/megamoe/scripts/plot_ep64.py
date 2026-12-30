@@ -62,6 +62,7 @@ def core_events(row, cube, host_fold, states):
     # the interval end and an index into the shared activity dictionary.
     result = [int(row[0])]
     waves = host_fold and len(row) == 256
+    interleaved = waves and not cube and bool(row[100])
     prefix = ""
 
     def until(slot, name, kind):
@@ -70,6 +71,13 @@ def core_events(row, cube, host_fold, states):
             raise ValueError(f'Non-monotonic or missing timestamp {slot} for {name}')
         state = states.setdefault((prefix + name, kind), len(states))
         result.extend((state, end))
+
+    def next_dispatch():
+        until(132, '下一波路由', 'route')
+        until(157, '等待下一波直方图', 'sync')
+        until(133, '下一波计数', 'route')
+        until(134, '下一波 MXFP4 GET', 'transfer')
+        until(135, '发布下一波行号', 'route')
 
     if not cube:
         until(22, '初始化', 'control')
@@ -102,6 +110,8 @@ def core_events(row, cube, host_fold, states):
         until(6, '拉取 MXFP4 行', 'transfer')
         until(30, '发布行号' if waves else '等待 GET 完成', 'route' if waves else 'wait')
         until(7, '结束分发' if waves else '复制重复命中', 'route')
+        if interleaved:
+            until(44, '等待第二批输入就绪', 'wait')
     for wave in range(2 if waves else 1):
         if waves:
             prefix = f'W{wave + 1} '
@@ -115,11 +125,17 @@ def core_events(row, cube, host_fold, states):
             until(slot, 'FC1 计算与发射' if cube else '激活准备', 'fc1' if cube else 'control')
             until(slot + 1, '等待 AIV 释放缓冲' if cube else '等待 AIC 的 Gate / Up', 'pair')
             until(slot + 2, 'FC1 与 FIX 写回' if cube else 'SwiGLU 与 H256 量化', 'fc1' if cube else 'activation')
+        if interleaved:
+            if wave == 0 and row[132]:
+                next_dispatch()
+            if wave == 1 and row[41]:
+                until(41, '准备第一波第三个对端', 'control')
+                until(42, '与 FC1 并行的第一波第三个对端归并', 'fold')
         if cube:
             until(35, 'FC1 收尾', 'fc1')
             until(9, '等待配对 AIV 收尾', 'pair')
         else:
-            until(9, '激活收尾', 'control')
+            until(9, '向量任务收尾', 'control')
         until(10, '等待 FC1 与量化同步', 'sync')
         if cube:
             for slot in range(100, 128):
@@ -127,16 +143,14 @@ def core_events(row, cube, host_fold, states):
                     break
                 until(slot, 'FC2 分块计算', 'fc2')
             until(11, 'FC2 收尾', 'fc2')
-        elif waves and wave == 0:
+        elif waves and wave == 0 and not interleaved:
             if row[44]:
                 until(44, '等待第二批输入就绪', 'wait')
-            until(132, '下一波路由', 'route')
-            until(157, '等待下一波直方图', 'sync')
-            until(133, '下一波计数', 'route')
-            until(134, '下一波 MXFP4 GET', 'transfer')
-            until(135, '发布下一波行号', 'route')
+            next_dispatch()
             until(11, '分发收尾与回传规划', 'route')
         elif waves and row[39]:
+            if row[109]:
+                until(109, '提交第一波第三个对端 RoCE', 'transfer')
             until(39, '规划第二波回传', 'route')
             until(40, '与 FC2 并行的第一波本机归并', 'fold')
             until(11, '本机归并收尾', 'control')
@@ -148,9 +162,9 @@ def core_events(row, cube, host_fold, states):
             until(37, '等待本卡计算完成', 'sync')
             until(32, '等待同机 FC2 就绪', 'wait')
             until(13, '等待本机同步', 'sync')
-            if row[89]:
-                for n in range(3):
-                    slot = 89 + 3 * n
+            if interleaved or row[89]:
+                for n in range(2 if interleaved and not wave else 3):
+                    slot = (100 if interleaved else 89) + 3 * n
                     until(slot, f'对端 {n+1} 双缓冲加权与量化', 'fold')
                     until(slot + 1, f'等待对端 {n+1} 各分片', 'sync')
                     if row[33] and row[slot + 1] <= row[33] <= row[slot + 2]:
@@ -163,7 +177,10 @@ def core_events(row, cube, host_fold, states):
                 until(14, '等待本机聚合', 'sync')
                 until(43, '提交 RoCE 回传', 'transfer')
             if row[47]:
-                until(47, '回传期间本机聚合', 'fold')
+                if wave or (not interleaved and not row[167]):
+                    until(47, '回传期间本机聚合', 'fold')
+                else:
+                    until(47, '回传收尾', 'control')
     prefix = ""
     if not cube:
         if waves:
@@ -216,6 +233,8 @@ def draw(folder, pdf, timelines, labels, host_fold):
     with np.load(folder / 'trace/rank_0/0.npz') as archive:
         waves = host_fold and archive['cycles'].shape[-1] == 256
         early = waves and bool(archive['cycles'][0, 0, 47])
+        interleaved = waves and bool(archive['cycles'][0, 0, 100])
+        local_with_fc2 = waves and bool(archive['cycles'][0, 0, 167])
     boundaries, colors = BOUNDARIES, COLORS
     if waves:
         boundaries, labels, colors = WAVE_BOUNDARIES, WAVE_LABELS, WAVE_COLORS
@@ -224,6 +243,11 @@ def draw(folder, pdf, timelines, labels, host_fold):
         labels = ['Pack', 'Input W1', 'Ready', 'Route', 'Counts', 'GET W1', 'FC1 W1', 'FC2 + GET W2',
                   'Remote W1', 'Local W1', 'FC1 W2', 'FC2 W2', 'Remote W2', 'Local W2',
                   'RoCE wait', 'Final fold', 'CQ drain']
+        if local_with_fc2:
+            labels[9] = 'W1 drain'
+            labels[11] = 'FC2 + Local W1'
+        if interleaved:
+            labels[6:11] = ['FC1 + GET W2', 'FC2 W1', 'Remote W1 ×2', 'W1 drain', 'FC1 + Fold W1']
         colors = COLORS[:6] + COLORS[6:10] * 2 + COLORS[-3:]
     stamps, counters, durations = load_case(folder, boundaries)
     frontier = stamps.max(axis=(1, 2))

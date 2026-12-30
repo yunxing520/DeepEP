@@ -138,7 +138,10 @@ constexpr uint32_t Send = Inbox + Hosts * PartialBytes;
 constexpr uint32_t Dispatch = Send + Rows * PacketBytes;
 // Each wave owns its BF16 result until every gateway finishes its reads.
 constexpr uint32_t SecondDown = Returned;
+// W2 FC1 consumes its input before FC2 overwrites this storage.
+constexpr uint32_t SecondDispatch = SecondDown;
 constexpr uint32_t WaveCounts = Inbox;
+static_assert(SecondDispatch + Rows * PayloadBytes <= WaveCounts);
 constexpr uint32_t HostSend = Send;
 constexpr uint32_t HostInbox = HostSend + Hosts * MaxBatch * PacketBytes;
 static_assert(SecondDown + Rows * H * 2 <= WaveCounts);
@@ -155,7 +158,8 @@ constexpr uint32_t ReceivePlan = FoldPlan + Hosts * MaxBatch * sizeof(uint32_t);
 static_assert(2 * Hosts * MaxBatch <= MaxSlots);
 constexpr uint32_t ReplicaWorkspaceBytes = 272U << 20;
 constexpr uint32_t WorkspaceBytes = Replica ? ReplicaWorkspaceBytes : 208U << 20;
-static_assert(FoldPlan + MaxSlots * sizeof(uint32_t) <= WorkspaceBytes);
+constexpr uint32_t HistogramReady = FoldPlan + MaxSlots * sizeof(uint32_t);
+static_assert(HistogramReady + Cubes * Line <= WorkspaceBytes);
 static_assert(Hosts * Stripes <= Vectors && Lanes <= Vectors);
 static_assert(TokenBytes == 2240 && PacketBytes == 4160);
 

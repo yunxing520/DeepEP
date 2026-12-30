@@ -8,7 +8,7 @@ namespace MegaMoeImpl::EP64 {
 // Calibration runs between forwards. Use two separate cache lines per link,
 // beyond the data workspace, so no forward or replay generation is consumed.
 constexpr uint32_t ClockBase = ReplicaWorkspaceBytes - 2 * World * Line;
-static_assert(ClockBase >= FoldPlan + MaxSlots * sizeof(uint32_t));
+static_assert(ClockBase >= HistogramReady + Cubes * Line);
 constexpr uint32_t ClockSamples = 64;
 
 #ifdef __DAV_C310_VEC__
