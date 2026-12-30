@@ -776,10 +776,22 @@ struct Router : Gateway {
             fence<HardEvent::MTE2_S>();
             // Only wait for lanes whose inverse maps and BF16 rows are used.
             // Reading the maps before the matching commit can see stale rows.
-            uint32_t needed = 0;
-            for (uint32_t j = 0; j < entries; ++j) {
-                const uint32_t owner = ids.GetValue(j) / Experts;
-                if (owner / Lanes == host()) needed |= 1U << (owner % Lanes);
+            // Compact the local TopK positions once, in Golden order. The
+            // offsets let each DMA bank hold as many whole tokens as fit.
+            uint16_t positions[16 * TopK];
+            uint16_t offsets[17];
+            offsets[0] = 0;
+            uint32_t needed = 0, hits = 0;
+            for (uint32_t t = 0; t < stop - first; ++t) {
+                for (uint32_t j = 0; j < TopK; ++j) {
+                    const uint32_t index = t * TopK + j;
+                    const uint32_t owner = ids.GetValue(index) / Experts;
+                    if (owner / Lanes != host()) continue;
+                    const uint32_t laneId = owner % Lanes;
+                    needed |= 1U << laneId;
+                    positions[hits++] = (laneId << 8) | index;
+                }
+                offsets[t + 1] = hits;
             }
             for (uint32_t i = 0; i < Lanes; ++i) {
                 if (((needed & ~ready) >> i) & 1U)
@@ -799,31 +811,27 @@ struct Router : Gateway {
                 SetFlag<HardEvent::MTE3_V>(slot);
             }
             uint32_t inputSlot = 0, outputSlot = 0;
-            for (uint32_t start = first; start < stop;) {
+            static_assert(chunkRows >= TopK && 16 * TopK <= 256);
+            for (uint32_t start = 0; start < stop - first;) {
                 auto rows = ub<bfloat16_t>(rowOffset + inputSlot * chunkRows * H * 2, chunkRows * H);
                 auto coeff = ub<float>(12288 + inputSlot * 64, chunkRows);
                 WaitFlag<HardEvent::V_S>(inputSlot);
                 WaitFlag<HardEvent::V_MTE2>(inputSlot);
-                uint32_t t = start, count = 0;
-                uint16_t offsets[17] = {};
-                while (t < stop && count <= chunkRows - TopK) {
-                    for (uint32_t j = 0; j < TopK; ++j) {
-                        const uint32_t index = (t - first) * TopK + j;
-                        const uint32_t owner = ids.GetValue(index) / Experts;
-                        if (owner / Lanes != host()) continue;
-                        const uint32_t laneId = owner % Lanes;
-                        const uint32_t row = map.GetValue(laneId * entries + index);
-                        auto* src = reinterpret_cast<GM_ADDR>(peers[laneId]) + row * H * 2;
-                        DataCopy(rows[count * H], gm<bfloat16_t>(src), H);
-                        coeff.SetValue(count++, weights.GetValue(index));
-                    }
-                    ++t;
-                    offsets[t - start] = count;
+                const uint32_t baseHit = offsets[start];
+                uint32_t t = start + 1;
+                while (t < stop - first && offsets[t + 1] <= baseHit + chunkRows) ++t;
+                for (uint32_t hit = baseHit; hit < offsets[t]; ++hit) {
+                    const uint32_t laneId = positions[hit] >> 8;
+                    const uint32_t index = positions[hit] & 255;
+                    const uint32_t row = map.GetValue(laneId * entries + index);
+                    auto* src = reinterpret_cast<GM_ADDR>(peers[laneId]) + row * H * 2;
+                    DataCopy(rows[(hit - baseHit) * H], gm<bfloat16_t>(src), H);
+                    coeff.SetValue(hit - baseHit, weights.GetValue(index));
                 }
                 fence<HardEvent::MTE2_V>();
                 fence<HardEvent::S_V>();
-                for (uint32_t i = 0; i < t - start; ++i) {
-                    const uint16_t offset = offsets[i], size = offsets[i + 1] - offset;
+                for (uint32_t i = start; i < t; ++i) {
+                    const uint16_t offset = offsets[i] - baseHit, size = offsets[i + 1] - offsets[i];
                     if (!size) continue;
                     auto packet = ub<uint8_t>(36864 + outputSlot * PacketBytes, PacketBytes);
                     auto* payload = reinterpret_cast<__ubuf__ int8_t*>(packet.GetPhyAddr());
@@ -833,7 +841,7 @@ struct Router : Gateway {
                     WaitFlag<HardEvent::MTE3_V>(outputSlot);
                     asc_vf_call<encode>(acc, payload);
                     fence<HardEvent::V_MTE3>();
-                    const uint32_t slot = source * MaxBatch + slots.GetValue(start + i - firstToken);
+                    const uint32_t slot = source * MaxBatch + slots.GetValue(first + i - firstToken);
                     DataCopy(gm<uint8_t>(base + HostSend + slot * PacketBytes), packet, PacketBytes);
                     SetFlag<HardEvent::MTE3_V>(outputSlot);
                     outputSlot ^= 1;
