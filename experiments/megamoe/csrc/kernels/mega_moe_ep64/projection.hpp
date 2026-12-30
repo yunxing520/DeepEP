@@ -38,13 +38,13 @@ struct PairStore {
         const uint32_t buffer = PairUB + (HostFold ? out.slot * PairBytes : 0);
         if (out.offset == 0) {
 #ifdef DEEPEP_EP64_CORE_TRACE
-            out.trace.event(pairTraceSlot(out.tile));
+            out.trace.tileEvent(pairTraceSlot(out.tile));
 #endif
             asc_sync_intra_wait(PIPE_FIX, target | PairEmpty);
 #ifdef DEEPEP_EP64_CORE_TRACE
             AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
-            out.trace.event(pairTraceSlot(out.tile) + 1);
+            out.trace.tileEvent(pairTraceSlot(out.tile) + 1);
 #endif
         }
         AscendC::LocalTensor<bfloat16_t> dst(AscendC::TPosition::VECCALC,
@@ -123,11 +123,11 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
                 mm(ta, tb, tc, shape, tsa, tsb);
             }
         }
-        if constexpr (first) trace.event(pairTraceSlot(job / Cubes) + 2);
-        else trace.event((HostFold ? 96 : 100) + job / Cubes);
+        if constexpr (first) trace.tileEvent(pairTraceSlot(job / Cubes) + 2);
+        else trace.tileEvent((HostFold ? 96 : 100) + job / Cubes);
     }
     if constexpr (first) {
-        trace.event(HostFold ? 9 : 35);
+        trace.event(HostFold ? (wave.index == 2 ? 13 : 9) : 35);
         asc_sync_intra_wait(PIPE_FIX, PairEmpty);
         asc_sync_intra_wait(PIPE_FIX, (HostFold ? 1 : SecondAiv) | PairEmpty);
         if constexpr (HostFold) asc_sync_intra_arrive(PIPE_FIX, DrainedCredit);

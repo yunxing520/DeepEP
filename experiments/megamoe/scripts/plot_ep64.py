@@ -63,6 +63,8 @@ def load_case(folder, boundaries):
                         total[:, 0::2, 0] += vectors[:, 0::2, 27]
                     total[:, 1::2, 0] = vectors[:, 1::2, 25:28].sum(-1)
                     total[:, 0::2, 1:] = vectors[:, 0::2, 28:30] + vectors[:, 0::2, 156:158]
+                    if vectors[0, 0, 30] and vectors[0, 0, 141]:
+                        total[:, 0::2, 1:] += vectors[:, 0::2, 158:160]
                 elif boundaries in (WAVE_BOUNDARIES, EARLY_BOUNDARIES):
                     total = total + vectors[:, :, 146:149]
                 totals.append(total)
@@ -93,23 +95,28 @@ def core_events(row, cube, host_fold, states):
 
     if waves and row[31]:
         if cube:
-            for index in range(2):
+            phases = 3 if row[139] else 2
+            for index in range(phases):
                 prefix = f'W{index + 1} '
-                until(8, '等待启动', 'sync')
-                for slot in range(32, 95, 3):
+                until(12 if index == 2 else 8, '等待启动', 'sync')
+                split = phases == 3 and index > 0
+                first = 62 if index == 2 else 32
+                for slot in range(first, first + 30 if split else 95, 3):
                     if not row[slot]:
                         break
                     until(slot, '等待源组与 FC1 计算', 'fc1')
                     until(slot + 1, '等待 AIV0 释放缓冲', 'pair')
                     until(slot + 2, 'FC1 与 FIX 写回', 'fc1')
-                until(9, 'FC1 收尾', 'fc1')
-                until(10, '回收双缓冲', 'pair')
-                for slot in range(96, 128):
+                until(13 if index == 2 else 9, 'FC1 收尾', 'fc1')
+                until(14 if index == 2 else 10, '回收双缓冲', 'pair')
+                first = 112 if index == 2 else 96
+                for slot in range(first, first + 16 if split else 128):
                     if not row[slot]:
                         break
                     until(slot, '等待 Hidden 与 FC2 分块计算', 'fc2')
-                until(19, '发布 FC2 完成', 'control')
-                row = row[128:]
+                until(11 if split and index == 1 else 19, '发布 FC2 完成', 'control')
+                if not index:
+                    row = row[128:]
         else:
             until(1, '打包输入与序号同步', 'route')
             sliced = bool(row[30])
@@ -157,16 +164,23 @@ def core_events(row, cube, host_fold, states):
                 gather(2)
                 if not sliced:
                     gather(3)
-            for index in range(2):
+            phases = 3 if sliced and activation and row[141] else 2
+            for index in range(phases):
                 prefix = f'W{index + 1} '
                 if activation:
-                    for slot in range(32, 95, 3):
+                    split = phases == 3 and index > 0
+                    first = 62 if index == 2 else 32
+                    for slot in range(first, first + 30 if split else 95, 3):
                         if not row[slot]:
                             break
                         until(slot, '等待源组与激活准备', 'control')
                         until(slot + 1, '等待 Gate / Up', 'pair')
                         until(slot + 2, 'SwiGLU 与 H256 量化', 'activation')
-                    until(19, '等待配对 AIC 回收', 'pair')
+                    if split and index == 1:
+                        until(13, '等待配对 AIC 回收', 'pair')
+                        until(14, '等待 W2 FC2 与本机通知', 'wait')
+                    else:
+                        until(19, '等待配对 AIC 回收', 'pair')
                 else:
                     until(19, '规划回传' if not index else '等待 FC2 与本机通知',
                           'route' if not index else 'wait')
@@ -177,7 +191,8 @@ def core_events(row, cube, host_fold, states):
             prefix = ''
             if sliced:
                 if activation:
-                    until(20, '等待分段 2 FC2 与本机通知' if row[26] else '等待 W2 FC2 与本机通知', 'wait')
+                    phase = '分段 2' if row[26] else f'W{phases}'
+                    until(20, f'等待 {phase} FC2 与本机通知', 'wait')
 
                 def fold_detail(group):
                     detail = 1 + 3 * group
@@ -193,7 +208,7 @@ def core_events(row, cube, host_fold, states):
                             until(detail + 2, '读取映射、拉取 BF16、加权与 INT8 编码', 'fold')
 
                 for group, slot in ((1, 20), (2, 24), (3, 25)):
-                    if activation and group == 1:
+                    if activation and (group == 1 or (group == 2 and phases == 3)):
                         continue
                     if group == 2 and row[27] and not activation:
                         prefix = '本机 '
@@ -495,6 +510,7 @@ def draw(folder, pdf, timelines, labels, host_fold):
         grouped = waves and bool(archive['cycles'][0, 0, 31])
         sliced = grouped and bool(archive['cycles'][0, 0, 30])
         cooperative = grouped and bool(archive['cycles'][0, 0, 152])
+        three_phases = sliced and bool(archive['cycles'][0, 0, 141])
         early = waves and bool(archive['cycles'][0, 0, 47])
         interleaved = waves and bool(archive['cycles'][0, 0, 100])
         local_with_fc2 = waves and bool(archive['cycles'][0, 0, 167])
@@ -520,6 +536,8 @@ def draw(folder, pdf, timelines, labels, host_fold):
     if sliced:
         labels = ['Pack', 'Input window', 'FC1 W1 + GET', 'W2 activation + GET', 'First fold + W2 FC2',
                   'Remote fold 2', 'Remote fold 3', 'Local fold', 'Return wait', 'Decode', 'CQ + readers']
+    if three_phases:
+        labels[3:6] = ['W2/W3 activation + GET', 'First fold + W3 FC2', 'Remote fold 2']
     stamps, counters, durations = load_case(folder, boundaries)
     frontier = stamps.max(axis=(1, 2))
     elapsed = frontier[:, -1]

@@ -9,6 +9,11 @@ struct Wave {
     GM_ADDR base = nullptr;
     uint32_t epoch = 0, index = 0;
 
+    // The two tail phases own disjoint, M16-aligned spans in bank 1.
+    __aicore__ inline uint32_t bank() const { return index == 0 ? 0 : 1; }
+
+    __aicore__ inline bool independent() const { return DownPhases == 3 && index != 0; }
+
     __aicore__ inline void publish(uint32_t region, uint32_t slot) const
     {
         WriteGmBypassDCache(reinterpret_cast<__gm__ uint32_t*>(base + region + slot * Line), epoch);
@@ -78,8 +83,9 @@ struct WaveCursor {
     __aicore__ inline bool next(uint32_t job, ProjectionJob& tile)
     {
         constexpr uint32_t columns = First ? PairColumns : H / Rotation;
-        while (part < 2) {
-            const uint32_t group = 2 * wave.index + part;
+        const bool single = wave.independent();
+        while (part < (single ? 1U : 2U)) {
+            const uint32_t group = single ? wave.index + 1 : 2 * wave.index + part;
             if (!expert) wave.wait(GroupReady, group);
             const auto current = wave.span(group, expert);
             uint32_t rows = current.count;
@@ -92,7 +98,7 @@ struct WaveCursor {
             if constexpr (First) {
                 // Start the long experts immediately. On the second pass
                 // fold short P99 tails into their partner when they fit.
-                if (!part && rows <= ShortRows) rows = 0;
+                if (!single && !part && rows <= ShortRows) rows = 0;
                 if (part) {
                     partner = wave.span(group - 1, expert);
                     if (!shortConsumed && partner.count && partner.count <= ShortRows) {
@@ -113,7 +119,7 @@ struct WaveCursor {
                         }
                     }
                 }
-            } else {
+            } else if (!single) {
                 partner = wave.span(group ^ 1U, expert);
                 const auto earlier = part ? partner : current;
                 const auto later = part ? current : partner;

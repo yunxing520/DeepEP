@@ -28,11 +28,27 @@ __aicore__ inline uint32_t pairTraceSlot(uint32_t tile)
 
 struct StageTrace {
     __gm__ uint64_t* row;
+    uint32_t phase = 0;
 
-    __aicore__ inline StageTrace nextWave() const
+    __aicore__ inline StageTrace nextWave(uint32_t index = 1) const
     {
-        if constexpr (TraceWords == 256) return {row + 128};
+        if constexpr (TraceWords == 256) return {row + 128, index};
         return *this;
+    }
+
+    // Split the second trace page between the two shorter waves. A phase
+    // boundary is recorded even for skewed experts exceeding the tile log.
+    __aicore__ inline void tileEvent(uint32_t slot) const
+    {
+#ifdef DEEPEP_EP64_CORE_TRACE
+        if (DownPhases == 3 && phase) {
+            const uint32_t offset = slot < 96 ? 30 : 16;
+            const uint32_t limit = slot < 96 ? 62 : 112;
+            if (slot >= limit) return;
+            if (phase == 2) slot += offset;
+        }
+        event(slot);
+#endif
     }
 
     __aicore__ inline void mark(uint32_t index) const

@@ -375,17 +375,17 @@ struct Router : Gateway {
         if constexpr (HostFold) asc_sync_intra_arrive(PIPE_MTE3, PairEmpty + 1);
         constexpr uint32_t workers = HostFold ? Cubes : Vectors;
         ProjectionCursor<true, PairRows> cursor{reinterpret_cast<__gm__ uint32_t*>(counts), batch, {wave}};
-        const uint32_t rowBase = wave.index * WaveRows;
+        const uint32_t rowBase = wave.bank() * WaveRows;
         ProjectionJob block;
         uint64_t active = 0, rows = 0;
         for (uint32_t job = worker / 2 + subBlock * Cubes; cursor.next(job, block); job += workers) {
-            trace.event(pairTraceSlot(job / workers));
+            trace.tileEvent(pairTraceSlot(job / workers));
             const uint32_t slot = HostFold ? (job / workers) % 2 : 0;
             auto src = ub<bfloat16_t>(PairUB + slot * PairBytes, PairRows * PairStride);
             asc_sync_intra_wait(PIPE_MTE2, PairFull + slot);
 #ifdef DEEPEP_EP64_CORE_TRACE
             fence<HardEvent::MTE2_S>();
-            trace.event(pairTraceSlot(job / workers) + 1);
+            trace.tileEvent(pairTraceSlot(job / workers) + 1);
 #endif
             fence<HardEvent::MTE2_V>();
 #ifdef DEEPEP_EP64_TRACE
@@ -428,7 +428,7 @@ struct Router : Gateway {
 #ifdef DEEPEP_EP64_TRACE
             active += GetSystemCycle() - startCycle;
             rows += block.count;
-            trace.event(pairTraceSlot(job / workers) + 2);
+            trace.tileEvent(pairTraceSlot(job / workers) + 2);
 #endif
         }
         if constexpr (HostFold) {
@@ -437,8 +437,8 @@ struct Router : Gateway {
         }
         if constexpr (HostFold) {
 #ifdef DEEPEP_EP64_CORE_TRACE
-            trace.counter(28, active);
-            trace.counter(29, rows);
+            trace.counter(wave.index == 2 ? 30 : 28, active);
+            trace.counter(wave.index == 2 ? 31 : 29, rows);
 #endif
         } else {
             trace.counter(19, active);
@@ -504,7 +504,7 @@ struct Router : Gateway {
         const uint32_t id = worker / 2;
         const auto segment = segmentFor(group);
         const uint32_t width = batch / Stripes;
-        const Wave wave{base, epoch, group / 2};
+        const Wave wave{base, epoch, phaseFor(group)};
         const uint32_t total = segment.count * Lanes * width;
         const uint32_t first = id * total / Cubes;
         const uint32_t length = (id + 1) * total / Cubes - first;
@@ -601,13 +601,13 @@ struct Router : Gateway {
                                   reinterpret_cast<__ubuf__ uint32_t*>(prefixes.GetPhyAddr()), id);
         fence<HardEvent::V_S>();
         const bool second = group % 2;
-        if (second) wave.wait(LayoutReady, wave.index);
+        if (second) wave.wait(LayoutReady, wave.bank());
         uint32_t cursor = second ? wave.span(group - 1, Experts - 1).end() : 0;
         uint32_t pair = 0, spare = SpareRows;
         for (uint32_t e = 0; e < Experts; ++e) {
             const uint32_t count = prefixes.GetValue(e * 2);
             const auto prev = second ? wave.span(group - 1, e) : SourceSpan{};
-            const auto span = placeSpan(cursor, pair, spare, count, second, prev);
+            const auto span = placeSpan(cursor, pair, spare, count, second, prev, !wave.independent());
             hist.SetValue(e, count);
             hist.SetValue(16 + e, span.row + prefixes.GetValue(e * 2 + 1));
             if (id == 0) plan.SetValue(e, span.packed());
@@ -619,11 +619,11 @@ struct Router : Gateway {
             DataCopy(gm<uint32_t>(base + WaveCounts + group * 64), hist, 16);
             if (!second) {
                 fence<HardEvent::MTE3_S>();
-                wave.publish(LayoutReady, wave.index);
+                wave.publish(LayoutReady, wave.bank());
             }
         }
         trace.event(event + 2);
-        auto* dest = base + WaveInput + wave.index * WaveRows * PayloadBytes;
+        auto* dest = base + WaveInput + wave.bank() * WaveRows * PayloadBytes;
         // MTE2 reads the next chunk while MTE3 scatters the previous
         // one. Neighboring TopK hits for a token share a single peer read.
         for (uint32_t slot = 0; slot < 2; ++slot) SetFlag<HardEvent::MTE3_MTE2>(slot);
@@ -715,7 +715,7 @@ struct Router : Gateway {
         DataCopy(gm<uint32_t>(base + WaveReceive + address), receive, width);
         DataCopy(gm<uint32_t>(base + WaveCuts + slot * CutEntries * 4), cuts, CutEntries);
         fence<HardEvent::MTE3_S>();
-        Wave{base, epoch, group / 2}.publish(PlanReady, slot);
+        Wave{base, epoch, phaseFor(group)}.publish(PlanReady, slot);
 #ifdef DEEPEP_EP64_CORE_TRACE
         if (group) trace.counter(124 + group, packets);
 #endif
@@ -740,7 +740,7 @@ struct Router : Gateway {
         const auto width = batch / Stripes;
         const uint32_t source = sourceHost(host(), task.slice.peer);
         const auto slot = task.slice.slot();
-        const Wave wave{base, epoch, group / 2};
+        const Wave wave{base, epoch, phaseFor(group)};
         const uint32_t phase = wave.index;
         const uint32_t detail = 1 + 3 * group;
         wave.wait(PlanReady, slot);
@@ -753,7 +753,7 @@ struct Router : Gateway {
         const uint32_t begin = firstToken + cuts.GetValue(part);
         const uint32_t end = firstToken + cuts.GetValue(part + 1);
         if constexpr (TraceWords == 256) trace.event(detail);
-        const uint32_t rowBase = WaveDown + wave.index * WaveRows * H * 2;
+        const uint32_t rowBase = WaveDown + wave.bank() * WaveRows * H * 2;
         uint64_t peers[Lanes];
         for (uint32_t i = 0; i < Lanes; ++i)
             peers[i] = reinterpret_cast<uint64_t>(peerBase(host() * Lanes + i) + rowBase);
@@ -887,7 +887,8 @@ struct Router : Gateway {
                 }
                 // A source can reuse its inputs after the final commit.
                 // Cover readers with zero hits on this stripe as well.
-                if (last && (stripe == FirstStripes - 1 || stripe == Stripes - 1))
+                if (last && (stripe == FirstStripes - 1 || stripe == Stripes - 1 ||
+                             (DownPhases == 3 && stripe + 1 == FirstStripes + MiddleStripes)))
                     for (uint32_t i = 0; i < Lanes; ++i)
                         wave.wait(DownReady, phase * Lanes + i);
                 if (!window) trace.event(100 + 2 * group);
@@ -1110,19 +1111,19 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
         SetFlag<HardEvent::FIX_S>(0);
         WaitFlag<HardEvent::FIX_S>(0);
         epoch = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(base + Sequence));
-        for (uint32_t index = 0; index < 2; ++index) {
+        for (uint32_t index = 0; index < DownPhases; ++index) {
             const Wave wave{base, epoch, index};
-            const auto row = index * WaveRows;
+            const auto row = wave.bank() * WaveRows;
             auto* input = base + WaveInput + row * PayloadBytes;
-            trace.mark(8);
+            const auto log = index ? trace.nextWave(index) : trace;
+            log.mark(index == 2 ? 12 : 8);
             groupedGemm<H, 2 * I>(input, input + CodeBytes, w1, meta1, nullptr,
-                                  batch, nullptr, trace, wave);
-            trace.mark(10);
+                                  batch, nullptr, log, wave);
+            log.mark(index == 2 ? 14 : 10);
             groupedGemm<I, H>(base + WaveHidden + row * I / 2, base + WaveScale + row * I / ScaleGroup,
-                              w2, meta2, base + WaveDown + row * H * 2, batch, nullptr, trace, wave);
+                              w2, meta2, base + WaveDown + row * H * 2, batch, nullptr, log, wave);
             wave.publishDown(index);
-            trace.mark(19);
-            if (!index) trace = trace.nextWave();
+            log.mark(index == 1 && DownPhases == 3 ? 11 : 19);
         }
 #elif defined(__DAV_C310_VEC__)
         if (router.worker % 2) router.sendInput(false);
@@ -1145,10 +1146,13 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             // may now overlap the first remote fold on AIV1.
             router.gatherSource(3);
             router.planSource(3);
-            router.trace = trace.nextWave();
-            router.activate(clamp, nullptr, {base, epoch, 1});
-            router.trace.mark(19);
-            router.announceDown(1);
+            for (uint32_t index = 1; index < DownPhases; ++index) {
+                router.trace = trace.nextWave(index);
+                router.activate(clamp, nullptr, {base, epoch, index});
+                router.trace.mark(index == 1 && DownPhases == 3 ? 13 : 19);
+                router.announceDown(index);
+                if (index == 1 && DownPhases == 3) router.trace.event(14);
+            }
         } else {
             router.gatherSource(1);
             router.sendInput(true);
@@ -1169,8 +1173,12 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.foldSource(0, firstReady);
             router.trace.event(27);
         }
-        router.foldSource(2, secondReady);
+        // W2 is now usable while AIV0 is feeding the last activation.
+        // Its producers are all odd, including every return QP owner.
+        if (!oddFoldOnly(2) || router.worker % 2)
+            router.foldSource(2, secondReady);
         router.trace.event(24);
+        if constexpr (DownPhases == 3) secondReady = 0;
         router.foldSource(3, secondReady);
         router.trace.event(25);
         if (router.worker % 2 == 0) router.foldSource(0, firstReady);

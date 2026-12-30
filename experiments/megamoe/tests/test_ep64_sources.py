@@ -64,7 +64,7 @@ int main(int argc, char**) {
                 const auto g = w * 2 + part;
                 for (uint32_t e = 0; e < Experts; ++e) {
                     auto prev = part ? wave.span(g-1,e) : SourceSpan{};
-                    auto span = placeSpan(row, pairs[part], spare, hits[g][e], part, prev);
+                    auto span = placeSpan(row, pairs[part], spare, hits[g][e], part, prev, !wave.independent());
                     auto* ptr = reinterpret_cast<uint64_t*>(memory + WavePlans + g * 256);
                     ptr[e] = span.packed();
                     for (uint32_t i = span.row; i < span.row + span.count; ++i) {
@@ -79,45 +79,49 @@ int main(int argc, char**) {
             assert(row <= WaveRows);
             std::vector<uint32_t> first(WaveRows), second(WaveRows);
             uint32_t notices = 0, count1 = 0, count2 = 0;
-            for (uint32_t core = 0; core < Cubes; ++core) {
-                WaveCursor<true,PairRows> producer{wave}, consumer{wave};
-                ProjectionJob t, u;
-                for (uint32_t j = core; producer.next(j,t); j += Cubes) {
-                    assert(consumer.next(j,u));
-                    assert(t.row==u.row && t.count==u.count && t.expert==u.expert && t.col==u.col);
-                    assert(j / Cubes < 21 && t.count && t.count<=PairRows && t.row%16==0);
-                    for (uint32_t i=t.row; i<t.row+t.count; ++i) {
-                        assert(i < WaveRows && owner[i] == int(t.expert));
-                        auto bit = 1u << (t.col/Rotation);
-                        assert(!(first[i]&bit));
-                        first[i] |= bit;
+            for (uint32_t phase = phaseFor(2*w); phase <= phaseFor(2*w+1); ++phase) {
+                Wave active{memory, epoch, phase};
+                assert(active.bank() == w);
+                for (uint32_t core = 0; core < Cubes; ++core) {
+                    WaveCursor<true,PairRows> producer{active}, consumer{active};
+                    ProjectionJob t, u;
+                    for (uint32_t j = core; producer.next(j,t); j += Cubes) {
+                        assert(consumer.next(j,u));
+                        assert(t.row==u.row && t.count==u.count && t.expert==u.expert && t.col==u.col);
+                        assert(j / Cubes < 21 && t.count && t.count<=PairRows && t.row%16==0);
+                        for (uint32_t i=t.row; i<t.row+t.count; ++i) {
+                            assert(i < WaveRows && owner[i] == int(t.expert));
+                            auto bit = 1u << (t.col/Rotation);
+                            assert(!(first[i]&bit));
+                            first[i] |= bit;
+                        }
+                        for (auto q : {producer.pair, producer.otherPair}) {
+                            if (q==InvalidSlot) continue;
+                            assert(phaseFor(q / MaxGroupPairs) == phase);
+                            assert(q % MaxGroupPairs < pairs[q / MaxGroupPairs % 2]);
+                            assert(asc_load_dev(reinterpret_cast<uint32_t*>(memory+PairReady+q*Line)) != epoch);
+                            wave.publish(PairReady,q);
+                            ++notices;
+                        }
+                        ++count1;
                     }
-                    for (auto q : {producer.pair, producer.otherPair}) {
-                        if (q==InvalidSlot) continue;
-                        assert(q / MaxGroupPairs / 2 == w);
-                        assert(q % MaxGroupPairs < pairs[q / MaxGroupPairs % 2]);
-                        assert(asc_load_dev(reinterpret_cast<uint32_t*>(memory+PairReady+q*Line)) != epoch);
-                        wave.publish(PairReady,q);
-                        ++notices;
+                }
+                for (uint32_t core=0; core<Cubes; ++core) {
+                    WaveCursor<false,256> cursor{active};
+                    ProjectionJob t;
+                    for (uint32_t j=core; cursor.next(j,t); j+=Cubes) {
+                        assert(j / Cubes < 32 && t.count && t.count<=256 && t.row%16==0);
+                        for (uint32_t i=t.row; i<t.row+t.count; ++i) {
+                            assert(i<WaveRows && (owner[i]==-1 || owner[i]==int(t.expert)));
+                            auto bit = 1u << (t.col/Rotation);
+                            assert(!(second[i]&bit));
+                            second[i] |= bit;
+                        }
+                        ++count2;
                     }
-                    ++count1;
                 }
             }
             assert(notices == pairs[0]+pairs[1]);
-            for (uint32_t core=0; core<Cubes; ++core) {
-                WaveCursor<false,256> cursor{wave};
-                ProjectionJob t;
-                for (uint32_t j=core; cursor.next(j,t); j+=Cubes) {
-                    assert(j / Cubes < 32 && t.count && t.count<=256 && t.row%16==0);
-                    for (uint32_t i=t.row; i<t.row+t.count; ++i) {
-                        assert(i<WaveRows && (owner[i]==-1 || owner[i]==int(t.expert)));
-                        auto bit = 1u << (t.col/Rotation);
-                        assert(!(second[i]&bit));
-                        second[i] |= bit;
-                    }
-                    ++count2;
-                }
-            }
             for (uint32_t i=0; i<WaveRows; ++i)
                 if (owner[i]>=0) assert(first[i]==63 && second[i]==65535);
             std::cout << total << ' ' << notices << ' ' << count1 << ' ' << count2 << '\n';
@@ -173,7 +177,7 @@ int main(int argc, char**) {
                         if (task.slice.slot() != slice.slot()) continue;
                         const auto owner = peer ? slice.owner() : stripe;
                         if (worker / 2 == owner && worker % 2 == (group == 1 || group == 2)) ++planners;
-                        if (group == 1 && worker % 2 == 0) continue;
+                        if (oddFoldOnly(group) && worker % 2 == 0) continue;
                         assert(task.workers <= MaxFoldParts && task.part < task.workers);
                         assert(!(mask & (1U << task.part)));
                         if (task.part == 0) assert(worker == 2 * owner + (peer != 0));
