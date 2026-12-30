@@ -742,6 +742,7 @@ struct Router : Gateway {
         const auto slot = task.slice.slot();
         const Wave wave{base, epoch, group / 2};
         const uint32_t phase = downPhase(group);
+        const uint32_t detail = 1 + 3 * group;
         wave.wait(PlanReady, slot);
         auto cuts = ub<uint32_t>(12544, CutEntries);
         auto slots = ub<uint32_t>(10240, MaxStripeTokens);
@@ -751,6 +752,7 @@ struct Router : Gateway {
         fence<HardEvent::MTE2_S>();
         const uint32_t begin = firstToken + cuts.GetValue(part);
         const uint32_t end = firstToken + cuts.GetValue(part + 1);
+        if constexpr (TraceWords == 256) trace.event(detail);
         const uint32_t rowBase = WaveDown + wave.index * WaveRows * H * 2;
         uint64_t peers[Lanes];
         for (uint32_t i = 0; i < Lanes; ++i)
@@ -786,6 +788,8 @@ struct Router : Gateway {
                                    (phase * Lanes + i) * Line), epoch, host() * Lanes + i);
             }
             ready |= needed;
+            if constexpr (TraceWords == 256)
+                if (first == begin) trace.event(detail + 1);
             auto* maps = base + WaveMap + source * Lanes * MetadataStride + first * TopK * 4;
             DataCopy(map, gm<uint32_t>(maps), DataCopyParams{Lanes, static_cast<uint16_t>(entries / 8),
                      static_cast<uint16_t>(MetadataStride / 32 - entries / 8), 0});
@@ -849,6 +853,7 @@ struct Router : Gateway {
         }
         const uint32_t startFlag = slot * MaxFoldParts;
         wave.publish(FoldReady, startFlag + part);
+        if constexpr (TraceWords == 256) trace.event(detail + 2);
         if (part != 0) return;
         const auto workers = task.workers;
         if (group) {

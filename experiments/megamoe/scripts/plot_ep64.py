@@ -178,12 +178,22 @@ def core_events(row, cube, host_fold, states):
             if sliced:
                 if activation:
                     until(20, '等待分段 2 FC2 与本机通知' if row[26] else '等待 W2 FC2 与本机通知', 'wait')
+
+                def fold_detail(group):
+                    detail = 1 + 3 * group
+                    if row[detail]:
+                        until(detail, '读取归并计划和槽位', 'route')
+                        if row[detail + 1]:
+                            until(detail + 1, '首块路由与等待所需 FC2 行', 'wait')
+                        until(detail + 2, '读取映射、拉取 BF16、加权与 INT8 编码', 'fold')
+
                 for group, slot in ((1, 20), (2, 24), (3, 25)):
                     if activation and group == 1:
                         continue
                     prefix = f'分段 {group} '
                     if activation and group == 3 and row[26]:
                         until(26, '等待 FC2 与本机通知', 'wait')
+                    fold_detail(group)
                     if row[100 + group * 2]:
                         until(100 + group * 2, '归并与等待其他生产者', 'fold')
                         if row[32] and not activation:
@@ -194,6 +204,8 @@ def core_events(row, cube, host_fold, states):
                                 until(32 + window, f'提交回传块 {window}', 'transfer')
                         until(101 + group * 2, '回传 PUT 提交完成', 'transfer')
                     until(slot, '归并与发布', 'fold')
+                prefix = '本机 '
+                fold_detail(0)
                 prefix = ''
                 until(16, '本机归并', 'fold')
                 for g in (1, 2, 3):
