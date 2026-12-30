@@ -421,9 +421,9 @@ struct Router : Gateway {
                 WaitFlag<HardEvent::MTE3_V>(0);
                 WaitFlag<HardEvent::MTE3_V>(1);
                 fence<HardEvent::MTE3_S>();
-                wave.publish(PairReady, cursor.schedule.pair);
+                wave.publishPair(cursor.schedule.pair);
                 if (cursor.schedule.otherPair != InvalidSlot)
-                    wave.publish(PairReady, cursor.schedule.otherPair);
+                    wave.publishPair(cursor.schedule.otherPair);
             }
 #ifdef DEEPEP_EP64_TRACE
             active += GetSystemCycle() - startCycle;

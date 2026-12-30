@@ -220,6 +220,9 @@ constexpr uint32_t WindowFlags = StripeReady + Hosts * Stripes * Line;
 // The 16 column producers for an M tile own consecutive flags. The
 // last column collects them and commits the M16 sectors to peer readers.
 constexpr uint32_t DownColumns = H / Rotation;
+constexpr uint32_t ColumnGroup = 4;
+constexpr uint32_t PairGroup = 1;
+static_assert(DownColumns % ColumnGroup == 0 && PairColumns % PairGroup == 0);
 constexpr uint32_t ColumnSlots = Cubes * 32;
 constexpr uint32_t ColumnReady = WindowFlags + ReturnWindows * Hosts * Stripes * Line;
 constexpr uint32_t RowReady = ColumnReady + DownPhases * ColumnSlots * Line;

@@ -24,13 +24,16 @@ struct Wave {
     {
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
         const uint32_t slot = index * ColumnSlots + job;
+        // Parallel subgroups acknowledge their own contiguous columns.
+        // All edges point to earlier jobs, including across core 27.
+        if (job % ColumnGroup == ColumnGroup - 1)
+            for (uint32_t col = 1; col < ColumnGroup; ++col)
+                wait(ColumnReady, slot - col);
         if (job % DownColumns != DownColumns - 1) {
             publish(ColumnReady, slot);
             return;
         }
-        // Only wait on earlier jobs of this exact M tile. No AIC can
-        // depend on a later job, including when jobs wrap past core 27.
-        for (uint32_t col = 1; col < DownColumns; ++col)
+        for (uint32_t col = ColumnGroup; col < DownColumns; col += ColumnGroup)
             wait(ColumnReady, slot - col);
         for (uint32_t row = tile.row; row < tile.row + tile.count; row += SectorRows)
             publish(RowReady, (bank() * WaveRows + row) / SectorRows);
@@ -58,6 +61,13 @@ struct Wave {
         return group * MaxGroupPairs + job;
     }
 
+    __aicore__ inline void publishPair(uint32_t pair) const
+    {
+        if (pair % PairGroup == PairGroup - 1)
+            for (uint32_t col = 1; col < PairGroup; ++col) wait(PairReady, pair - col);
+        publish(PairReady, pair);
+    }
+
     __aicore__ inline void waitHidden(uint32_t group, SourceSpan span, const ProjectionJob& tile) const
     {
         if (tile.row >= span.row + span.count || tile.row + tile.count <= span.row) return;
@@ -69,7 +79,8 @@ struct Wave {
         for (uint32_t p = first; p < parts; ++p) {
             if (span.row + tileStart(span.count, parts, p) >= tile.row + tile.count) break;
             const auto pair = pairIndex(group, span.firstPair + p * PairColumns);
-            for (uint32_t col = 0; col < PairColumns; ++col) wait(PairReady, pair + col);
+            for (uint32_t col = PairGroup - 1; col < PairColumns; col += PairGroup)
+                wait(PairReady, pair + col);
         }
     }
 };
