@@ -169,7 +169,7 @@ def core_events(row, cube, host_fold, states):
                 if row_ready:
                     until(145, '首波逆映射发布', 'control')
                 gather(2)
-                if not sliced:
+                if not sliced or row[15]:
                     gather(3)
             phases = 3 if sliced and activation and row[141] else 2
             first_page = row
@@ -199,7 +199,7 @@ def core_events(row, cube, host_fold, states):
                     else:
                         until(19, '规划回传' if not index else '等待 FC2 与本机通知',
                               'route' if not index else 'wait')
-                if sliced and activation and index == last_get:
+                if sliced and activation and first_page[15] and index == last_get:
                     row = first_page
                     gather(3)
                 row = first_page[128:]
@@ -424,9 +424,10 @@ def sliced_transfers(stamps, times, rank):
         group = groups[0]
         # The gather observer on this rank handles the opposite direction
         # of this QP. Its event includes any earlier commit checks.
-        observer = 2 * positions[group] + int(group != 3)
+        even_reader = group == 3 and bool(stamps[0, 15])
+        observer = 2 * positions[group] + int(not even_reader)
         positions[group] += 1
-        planner = worker - int(group == 3)
+        planner = worker - int(even_reader)
         total = int(stamps[planner, 124 + group])
         counts = stamps[worker, 168:168 + windows] if rows else [total]
         if sum(counts) != total:

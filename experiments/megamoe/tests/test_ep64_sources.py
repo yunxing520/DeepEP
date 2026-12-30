@@ -184,7 +184,7 @@ int main(int argc, char**) {
                         const auto task = foldTask(worker, group);
                         if (task.slice.slot() != slice.slot()) continue;
                         const auto owner = peer ? slice.owner() : stripe;
-                        if (worker / 2 == owner && worker % 2 == (group == 1 || group == 2)) ++planners;
+                        if (worker / 2 == owner && worker % 2 == (group != 0)) ++planners;
                         if (oddFoldOnly(group) && worker % 2 == 0) continue;
                         assert(task.workers <= MaxFoldParts && task.part < task.workers);
                         assert(!(mask & (1U << task.part)));

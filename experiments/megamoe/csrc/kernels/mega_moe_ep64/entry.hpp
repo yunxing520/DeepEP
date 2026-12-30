@@ -1234,14 +1234,6 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.activate(clamp, nullptr, {base, epoch, 0});
             trace.mark(19);
             for (uint32_t index = 1; index < DownPhases; ++index) {
-                // The independent middle activation can start immediately.
-                // Reuse its released pair buffers for the final GET while
-                // AICs execute the middle down projection.
-                if (index + 1 == DownPhases) {
-                    router.trace = trace;
-                    router.gatherSource(3);
-                    router.planSource(3);
-                }
                 router.trace = trace.nextWave(index);
                 router.announceMaps(index);
                 router.trace.event(16 + index);
@@ -1256,6 +1248,10 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             trace.nextWave().event(17);
             router.gatherSource(2);
             router.planSource(2);
+            // AIV0 can consume the middle projection as soon as G2 is
+            // ready. Fetch the final group concurrently on the odd AIVs.
+            router.gatherSource(3);
+            router.planSource(3);
             trace.mark(19);
             router.trace = trace.nextWave();
             router.trace.mark(19);
