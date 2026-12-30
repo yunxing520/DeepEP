@@ -44,11 +44,12 @@ def run(args, group):
         raise ValueError('Unexpected expert replica layout')
     if rank == 0:
         args.output.mkdir(parents=True, exist_ok=False)
-        manifest['host_fold'] = args.host_fold
-        (args.output / 'manifest.json').write_text(json.dumps(manifest, indent=2))
     weights = projections(args.fixtures, rank)
     group.barrier('weights ready')
-    op = EP64MXFP4(group, weights, redundant_experts=1, host_fold=args.host_fold)
+    op = EP64MXFP4(group, weights, redundant_experts=1)
+    if rank == 0:
+        manifest['host_fold'] = op.host_fold
+        (args.output / 'manifest.json').write_text(json.dumps(manifest, indent=2))
     timer = None
     if args.cache_library:
         from .ep64_perf import ReplayTimer
@@ -94,7 +95,8 @@ def main():
     parser.add_argument('--cache-library', type=Path, help='Enable ACL Graph timing with libspot_cache_flush.so')
     parser.add_argument('--calls', type=int, default=53)
     parser.add_argument('--replays', type=int, default=4)
-    parser.add_argument('--host-fold', action='store_true', help='Quantize one contribution per host at BS448/512')
+    # Accept earlier launch scripts that explicitly requested the default.
+    parser.add_argument('--host-fold', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--trace', action='store_true', help='Record per-core stage cycles on a diagnostic graph')
     parser.add_argument('--bs', type=int, nargs='+', choices=BATCHES, default=BATCHES)
     parser.add_argument('--routing', nargs='+', choices=('p99', 'balanced'), default=['p99', 'balanced'])

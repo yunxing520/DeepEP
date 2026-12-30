@@ -25,7 +25,7 @@ def check_case(model, bs):
 class EP64MXFP4:
     """Collective SHMEM owner. All forwards are serialized on the creating stream."""
 
-    def __init__(self, group, projections, *, activation_clamp=None, redundant_experts=0, host_fold=False):
+    def __init__(self, group, projections, *, activation_clamp=None, redundant_experts=0, host_fold=None):
         import torch
         from deep_ep._native import require_native
         from .api import _extension
@@ -37,7 +37,8 @@ class EP64MXFP4:
             raise ValueError("EP64 supports zero or one replica per rank")
         if host_fold and not redundant_experts:
             raise ValueError("EP64 host folding requires the 10+1 layout")
-        self.host_fold = host_fold
+        # The native launcher selects the two-wave kernel only for BS448/512.
+        self.host_fold = bool(redundant_experts) if host_fold is None else host_fold
         slots = LOCAL_EXPERTS + redundant_experts
         self.clamp = normalize_clamp(activation_clamp)
         extension = _extension()

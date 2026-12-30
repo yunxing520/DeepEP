@@ -312,12 +312,12 @@ launch=(python -m torch.distributed.run --nnodes=4 --nproc-per-node=16 --node-ra
 
 省略 `--cache-library` 可单独验精度。性能模式按 BS 捕获图，两种路由复用原输入地址。每次回放按 L2 分核读、D2D、CMO、输入预取、64 KiB NOP、设备时钟等待、融合算子顺序执行。以放行到后继读时钟任务的间隔计时，包含任务切换开销。每次回放丢弃前三次调用，逐轮取 64 卡最大耗时，再统计 P50、P99 及 `64 × BS / 平均耗时`。`p99` 目录表示满足十项约束的合成非均衡路由，`p99_us` 是实测耗时分位数。
 
-`--host-fold` 在 BS448 和 BS512 启用主机聚合。每个目标主机按 TopK 顺序用 FP32 加权归并本机 BF16 专家输出，量化成 INT8 后回传，源卡按主机序累加。默认使用逐 rank 量化，两条路径对照同一份逐 rank Golden。
+10+1 布局下，BS448 和 BS512 自动启用双波流水和主机聚合。每个目标主机按 TopK 顺序用 FP32 加权归并本机 BF16 专家输出，量化成 INT8 后回传，源卡按主机序累加。BS4、10、60 使用逐 rank 量化。所有批次都对照逐 rank Golden 验证精度。
 
 在上述四机启动命令中，以下参数选择 BS448 的两种路由和按来源主机分组的流水。每次运行前为 `launch` 设置独立的输出目录。
 
 ```bash
-"${launch[@]}" --host-fold --bs 448 --routing balanced p99 \
+"${launch[@]}" --bs 448 --routing balanced p99 \
     --cache-library bench/build/libspot_cache_flush.so --calls 53 --replays 6
 ```
 
