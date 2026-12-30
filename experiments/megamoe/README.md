@@ -314,6 +314,17 @@ launch=(python -m torch.distributed.run --nnodes=4 --nproc-per-node=16 --node-ra
 
 `--host-fold` 在 BS448 和 BS512 启用主机聚合。每个目标主机按 TopK 顺序用 FP32 加权归并本机 BF16 专家输出，量化成 INT8 后回传，源卡按主机序累加。默认使用逐 rank 量化，两条路径对照同一份逐 rank Golden。
 
+在上述四机启动命令中，以下参数选择 BS448 的两种路由和按来源主机分组的流水。每次运行前为 `launch` 设置独立的输出目录。
+
+```bash
+"${launch[@]}" --host-fold --bs 448 --routing balanced p99 \
+    --cache-library bench/build/libspot_cache_flush.so --calls 53 --replays 6
+```
+
+每卡打包后立即提交三个远端的 RoCE 输入。按相对主机编号分成 G0–G3，G0 为本机。AIV0 先收集 G0，再使用两块 M112 的 UB 接收 FIX 输出，执行 SwiGLU、BF16 舍入和 H256 旋转量化。AIV1 并行收集 G1–G3。FC1 优先启动长块，首组至多 48 行的专家可与第二组拼成一个 M112 块。FC2 按 G0/G1 和 G2/G3 两波读取对应的 Hidden 数据与比例。各分片按命中行数分工，完成后由所属 QP 直接提交。
+
+`balanced_448/performance.json` 与 `p99_448/performance.json` 分别给出两种路由的 `p50_us` 和 `p99_us`。同时检查各自 `accuracy.json` 中 64 卡的计数与精度。排查阶段耗时时另起一个输出目录，加 `--trace` 运行相同参数。
+
 加 `--trace` 可单独采集 28 个 AIC 和 56 个 AIV 的分段时间戳。将四机 `RUN_DIR` 中各 rank 的文件合并，运行 `python experiments/megamoe/scripts/plot_ep64.py "$RUN_DIR"` 生成交互式 stages.html、timeline.json、stages.pdf 和 stages.json。每次选用最接近全卡耗时 P50 的一次真实调用，所有卡共用此样本。逐核视图用斜纹标识显式等待和屏障，计算区间内仍可能存在硬件流水停顿。打点图以各阶段最晚完成时刻的差值表示耗时。正式时延和吞吐取关闭打点的 `performance.json`。
 
 ##### 每卡 10 个原始专家

@@ -25,6 +25,12 @@ COLORS = ['#b9cfd6', '#156aa3', '#69aecb', '#138774', '#78c6a7', '#155d55',
 # W2 input GET overlaps W1 FC2, and W1 RoCE return overlaps W2 compute.
 WAVE_BOUNDARIES = [0, 1, 2, 3, 4, 5, 8, 10, 12, 43, 138, 140, 171, 144, 149, 145]
 EARLY_BOUNDARIES = [0, 1, 2, 3, 4, 5, 8, 10, 12, 43, 47, 138, 140, 171, 175, 144, 149, 145]
+# Source grouping has independent AIV0/AIV1 work. A frontier spans
+# the last completion of the two roles, including their overlap.
+SOURCE_BOUNDARIES = [0, 1, 2, 19, 147, 148, 144, 149, 150, 151]
+SOURCE_LABELS = ['Pack', 'Input submit', 'FC1 W1 + gather', 'FC1 W2 + FC2 W1',
+                 'Fold G0/G1', 'Fold G2/G3', 'Stripe wait', 'Final fold', 'CQ + readers']
+SOURCE_COLORS = [COLORS[i] for i in (0, 1, 6, 7, 8, 9, 10, 11, 12)]
 WAVE_LABELS = LABELS[:6] + ['FC1 W1', 'FC2 + GET W2', 'Fold W1', 'FC1 W2', 'FC2 W2', 'Fold W2'] + LABELS[-3:]
 WAVE_COLORS = COLORS[:6] + COLORS[6:9] * 2 + COLORS[-3:]
 
@@ -44,7 +50,14 @@ def load_case(folder, boundaries):
                     raise ValueError(f'Missing AIV timestamps on rank {rank}')
                 rows.append((vectors[:, :, boundaries] - archive['release'][:, None, None]) / archive['rate'])
                 total = vectors[:, :, 18:21]
-                if boundaries in (WAVE_BOUNDARIES, EARLY_BOUNDARIES):
+                if boundaries == SOURCE_BOUNDARIES:
+                    # AIV0 owns G0 and both activation passes. AIV1
+                    # owns G1..G3 and may have a pack timestamp at 24.
+                    total = np.zeros_like(vectors[:, :, :3])
+                    total[:, 0::2, 0] = vectors[:, 0::2, 24]
+                    total[:, 1::2, 0] = vectors[:, 1::2, 25:28].sum(-1)
+                    total[:, 0::2, 1:] = vectors[:, 0::2, 28:30] + vectors[:, 0::2, 156:158]
+                elif boundaries in (WAVE_BOUNDARIES, EARLY_BOUNDARIES):
                     total = total + vectors[:, :, 146:149]
                 totals.append(total)
         stamps.append(np.concatenate(rows))
@@ -71,6 +84,59 @@ def core_events(row, cube, host_fold, states):
             raise ValueError(f'Non-monotonic or missing timestamp {slot} for {name}')
         state = states.setdefault((prefix + name, kind), len(states))
         result.extend((state, end))
+
+    if waves and row[31]:
+        if cube:
+            for index in range(2):
+                prefix = f'W{index + 1} '
+                until(8, '等待启动', 'sync')
+                for slot in range(32, 95, 3):
+                    if not row[slot]:
+                        break
+                    until(slot, '等待源组与 FC1 计算', 'fc1')
+                    until(slot + 1, '等待 AIV0 释放缓冲', 'pair')
+                    until(slot + 2, 'FC1 与 FIX 写回', 'fc1')
+                until(9, 'FC1 收尾', 'fc1')
+                until(10, '回收双缓冲', 'pair')
+                for slot in range(96, 128):
+                    if not row[slot]:
+                        break
+                    until(slot, '等待 Hidden 与 FC2 分块计算', 'fc2')
+                until(19, '发布 FC2 完成', 'control')
+                row = row[128:]
+        else:
+            until(1, '打包输入与序号同步', 'route')
+            until(2, '提前提交 RoCE 输入', 'transfer')
+            activation = bool(row[3])
+            for group in ([0] if activation else [1, 2, 3]):
+                prefix = f'G{group} '
+                event = 3 + 4 * group
+                until(event, '等待分片与本机通知', 'wait')
+                until(event + 1, '扫描路由', 'route')
+                until(event + 2, '直方图与行布局', 'route')
+                until(event + 3, 'MXFP4 GET 与行号发布', 'transfer')
+            for index in range(2):
+                prefix = f'W{index + 1} '
+                if activation:
+                    for slot in range(32, 95, 3):
+                        if not row[slot]:
+                            break
+                        until(slot, '等待源组与激活准备', 'control')
+                        until(slot + 1, '等待 Gate / Up', 'pair')
+                        until(slot + 2, 'SwiGLU 与 H256 量化', 'activation')
+                    until(19, '等待配对 AIC 回收', 'pair')
+                else:
+                    until(19, '规划回传' if not index else '等待 FC2 与本机通知',
+                          'route' if not index else 'wait')
+                if not index:
+                    row = row[128:]
+            prefix = ''
+            until(20, 'G0 本地归并' if activation else 'G1 归并与提交', 'fold')
+            until(16, 'G2 归并与提交' if activation else 'G3 就绪与归并提交', 'fold')
+            until(21, '等待本分片回传', 'wait')
+            until(22, '最终归并', 'fold')
+            until(23, 'CQ 回收与读者确认', 'wait')
+        return result
 
     def next_dispatch():
         until(132, '下一波路由', 'route')
@@ -218,7 +284,10 @@ def core_sample(folder, sample, host_fold):
             if stamps.shape[1] == 24:
                 return None
             if host_fold and stamps.shape[1] == 256:
-                packets.append(int(stamps[:56, [99, 227]].sum()))
+                if stamps[0, 31]:
+                    packets.append(int(stamps[1:56:2, 94:97].sum()))
+                else:
+                    packets.append(int(stamps[:56, [99, 227]].sum()))
             release = int(archive['release'][call])
             rows = np.where(stamps, np.rint((stamps - release) * (1000 / archive['rate'])), 0)
             tracks = [core_events(row, i >= 56, host_fold, states) for i, row in enumerate(rows)]
@@ -232,6 +301,7 @@ def core_sample(folder, sample, host_fold):
 def draw(folder, pdf, timelines, labels, host_fold):
     with np.load(folder / 'trace/rank_0/0.npz') as archive:
         waves = host_fold and archive['cycles'].shape[-1] == 256
+        grouped = waves and bool(archive['cycles'][0, 0, 31])
         early = waves and bool(archive['cycles'][0, 0, 47])
         interleaved = waves and bool(archive['cycles'][0, 0, 100])
         local_with_fc2 = waves and bool(archive['cycles'][0, 0, 167])
@@ -249,6 +319,8 @@ def draw(folder, pdf, timelines, labels, host_fold):
         if interleaved:
             labels[6:11] = ['FC1 + GET W2', 'FC2 W1', 'Remote W1 ×2', 'W1 drain', 'FC1 + Fold W1']
         colors = COLORS[:6] + COLORS[6:10] * 2 + COLORS[-3:]
+    if grouped:
+        boundaries, labels, colors = SOURCE_BOUNDARIES, SOURCE_LABELS, SOURCE_COLORS
     stamps, counters, durations = load_case(folder, boundaries)
     frontier = stamps.max(axis=(1, 2))
     elapsed = frontier[:, -1]

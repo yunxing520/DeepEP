@@ -6,9 +6,35 @@
 #include "kernels/mega_moe_common/epilogue/quant/mxfp4_quant.hpp"
 
 namespace MegaMoeImpl::EP64 {
+// Keep the BF16 rounding point of the Golden, but pass the rounded
+// numbers straight to the butterfly registers instead of rereading UB.
+__simd_callee__ inline void gatedInput(AscendC::Reg::RegTensor<float>& value,
+                                      __ubuf__ bfloat16_t* gate, float limit)
+{
+    using namespace AscendC::Reg;
+    auto mask = CreateMask<float, MaskPattern::ALL>();
+    RegTensor<bfloat16_t> g, u, rounded;
+    RegTensor<float> up, denom;
+    LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(g, gate);
+    LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(u, gate + Rotation);
+    Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(value, g, mask);
+    Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(up, u, mask);
+    Mins(value, value, limit, mask);
+    Mins(up, up, limit, mask);
+    Maxs(up, up, -limit, mask);
+    Muls(denom, value, -1.f, mask);
+    Exp(denom, denom, mask);
+    Adds(denom, denom, 1.f, mask);
+    Div(value, value, denom, mask);
+    Mul(value, value, up, mask);
+    Cast<bfloat16_t, float, Activation::CAST_FP32_TO_BF16>(rounded, value, mask);
+    Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(value, rounded, mask);
+}
+
 // Four consecutive FP32 vector registers form one Sylvester block. Each
 // Stockham step extracts all even/odd pairs, then concatenates sums and differences.
-__simd_vf__ inline void rotate256(__ubuf__ bfloat16_t* input, uint16_t blocks)
+__simd_vf__ inline void rotate256(__ubuf__ bfloat16_t* input, uint16_t blocks,
+                                 __ubuf__ bfloat16_t* pairs, float clamp)
 {
     using namespace AscendC::Reg;
     auto mask = CreateMask<float, MaskPattern::ALL>();
@@ -16,14 +42,22 @@ __simd_vf__ inline void rotate256(__ubuf__ bfloat16_t* input, uint16_t blocks)
         __ubuf__ bfloat16_t* block = input + i * 256;
         RegTensor<float> a, b, c, d, e0, e1, o0, o1;
         RegTensor<bfloat16_t> x0, x1, x2, x3;
-        LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(x0, block);
-        LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(x1, block + 64);
-        LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(x2, block + 128);
-        LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(x3, block + 192);
-        Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(a, x0, mask);
-        Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(b, x1, mask);
-        Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(c, x2, mask);
-        Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(d, x3, mask);
+        if constexpr (HostFold) {
+            auto* row = pairs + i * PairStride;
+            gatedInput(a, row, clamp);
+            gatedInput(b, row + 64, clamp);
+            gatedInput(c, row + 128, clamp);
+            gatedInput(d, row + 192, clamp);
+        } else {
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(x0, block);
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(x1, block + 64);
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(x2, block + 128);
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(x3, block + 192);
+            Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(a, x0, mask);
+            Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(b, x1, mask);
+            Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(c, x2, mask);
+            Cast<float, bfloat16_t, Activation::CAST_INPUT_TO_FP32>(d, x3, mask);
+        }
         for (uint16_t stage = 0; stage < 8; ++stage) {
             DeInterleave(e0, o0, a, b);
             DeInterleave(e1, o1, c, d);
@@ -100,23 +134,27 @@ constexpr uint32_t QuantRows = 16;
 constexpr uint32_t ScalePerBlock = Rotation / ScaleGroup;
 static_assert(QuantRows * ScalePerBlock == 128);
 
-__aicore__ inline void rotateQuantH256(AscendC::LocalTensor<bfloat16_t> input, uint16_t rows,
-                                      GM_ADDR data, GM_ADDR scales)
+__aicore__ inline void quantizeRotated(AscendC::LocalTensor<bfloat16_t> input, uint16_t rows,
+                                      GM_ADDR data, GM_ADDR scales, uint32_t bank)
 {
     using namespace AscendC;
     auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr());
-    auto packed = ub<uint8_t>(16384, QuantRows * Rotation / 2);
+    constexpr uint32_t packedBytes = QuantRows * Rotation / 2;
+    static_assert(16384 + 2 * packedBytes <= 20480);
+    static_assert(!HostFold || 22528 + 2 * QuantRows * 32 <= PairUB);
+    auto packed = ub<uint8_t>(16384 + bank * packedBytes, packedBytes);
     auto sf = ub<uint8_t>(20480, 256);
     auto* peak = reinterpret_cast<__ubuf__ uint16_t*>(20992);
     auto* inverse = reinterpret_cast<__ubuf__ uint16_t*>(21504);
-    asc_vf_call<rotate256>(src, rows);
-    PipeBarrier<PIPE_V>();
     MxQuant::ComputeGroupMaxExp(src, peak, rows * Rotation, rows);
     PipeBarrier<PIPE_V>();
     MxQuant::ComputeMxScale<fp4x2_e2m1_t>(peak, reinterpret_cast<__ubuf__ uint16_t*>(sf.GetPhyAddr()),
                                           inverse, rows * ScalePerBlock, 1);
     PipeBarrier<PIPE_V>();
-    auto padded = ub<uint8_t>(22528, QuantRows * 32);
+    // Only the packed data and the padded scale array are MTE3 sources.
+    // Overlap the next SwiGLU, butterfly and exponent reduction with DMA.
+    if constexpr (HostFold) WaitFlag<HardEvent::MTE3_V>(bank);
+    auto padded = ub<uint8_t>(22528 + bank * QuantRows * 32, QuantRows * 32);
     asc_vf_call<padScales>(reinterpret_cast<__ubuf__ int32_t*>(sf.GetPhyAddr()),
                            reinterpret_cast<__ubuf__ int32_t*>(padded.GetPhyAddr()));
     fence<HardEvent::V_MTE3>();
@@ -130,7 +168,8 @@ __aicore__ inline void rotateQuantH256(AscendC::LocalTensor<bfloat16_t> input, u
                                   static_cast<uint16_t>((rows + 1) / 2));
     fence<HardEvent::V_MTE3>();
     DataCopyPad(gm<uint8_t>(data), packed, DataCopyExtParams{rows, Rotation / 2, 0, (I - Rotation) / 2, 0});
-    fence<HardEvent::MTE3_V>();
+    if constexpr (HostFold) SetFlag<HardEvent::MTE3_V>(bank);
+    else fence<HardEvent::MTE3_V>();
 }
 
 constexpr AscendC::Reg::CastTrait RoundInt = {AscendC::Reg::RegLayout::UNKNOWN, AscendC::Reg::SatMode::SAT,

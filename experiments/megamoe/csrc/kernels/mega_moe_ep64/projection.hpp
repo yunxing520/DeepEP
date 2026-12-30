@@ -71,7 +71,8 @@ struct PairedCopy : Base {
 // Both operands are K-contiguous E2M1, with one E8M0 byte per 32 K values.
 // Each tile spans all of K so the accumulator is rounded only once by FIX.
 template<uint32_t K, uint32_t N, uint32_t M>
-__aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch, GM_ADDR counts, StageTrace trace)
+__aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch,
+                                GM_ADDR counts, StageTrace trace, Wave wave = {})
 {
     using Arch = Catlass::Arch::Ascend950;
     using Row = Catlass::layout::RowMajor;
@@ -84,9 +85,9 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
     constexpr bool first = N == 2 * I;
     constexpr uint32_t rowStride = Replica && first ? PayloadBytes * 2 : K;
     constexpr uint32_t scaleStride = Replica && first ? PayloadBytes : K / 32;
-    auto layoutA = tla::MakeLayout<F4, Row>(Rows, rowStride);
+    auto layoutA = tla::MakeLayout<F4, Row>(HostFold ? WaveRows : Rows, rowStride);
     auto layoutB = tla::MakeLayout<F4, Col>(K, N);
-    auto scaleA = tla::MakeMxScaleLayout<Scale, Row, false>(Rows, scaleStride);
+    auto scaleA = tla::MakeMxScaleLayout<Scale, Row, false>(HostFold ? WaveRows : Rows, scaleStride);
     auto scaleB = tla::MakeMxScaleLayout<Scale, Col, true>(K / 32, N);
     static_assert(!first || M <= PairRows);
     using BaseCopy = Catlass::Gemm::Tile::PackedMxTileCopyTla<
@@ -97,7 +98,7 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
     Block mm(resource);
     auto a = tensor<F4>(x, layoutA);
     auto sa = tensor<Scale>(sx, scaleA);
-    ProjectionCursor<first, M> cursor{reinterpret_cast<__gm__ uint32_t*>(counts), batch};
+    ProjectionCursor<first, M> cursor{reinterpret_cast<__gm__ uint32_t*>(counts), batch, {wave}};
     ProjectionJob block;
     for (uint32_t job = AscendC::GetBlockIdx(); cursor.next(job, block); job += Cubes) {
         auto b = tensor<F4>(w + block.expert * N * K / 2, layoutB);
@@ -117,27 +118,29 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
 #endif
                 mm(ta, tb, dst, shape, tsa, tsb);
             } else {
-                auto c = tensor<bfloat16_t>(y, tla::MakeLayout<bfloat16_t, Row>(Rows, N));
+                auto c = tensor<bfloat16_t>(y, tla::MakeLayout<bfloat16_t, Row>(HostFold ? WaveRows : Rows, N));
                 auto tc = GetTile(c, tla::MakeCoord(block.row, col), tla::MakeShape(block.count, Rotation));
                 mm(ta, tb, tc, shape, tsa, tsb);
             }
         }
         if constexpr (first) trace.event(pairTraceSlot(job / Cubes) + 2);
-        else trace.event(100 + job / Cubes);
+        else trace.event((HostFold ? 96 : 100) + job / Cubes);
     }
     if constexpr (first) {
-        trace.event(35);
+        trace.event(HostFold ? 9 : 35);
         asc_sync_intra_wait(PIPE_FIX, PairEmpty);
         asc_sync_intra_wait(PIPE_FIX, (HostFold ? 1 : SecondAiv) | PairEmpty);
+        if constexpr (HostFold) asc_sync_intra_arrive(PIPE_FIX, DrainedCredit);
     }
 }
 
 template<uint32_t K, uint32_t N>
-__aicore__ inline void groupedGemm(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch, GM_ADDR counts, StageTrace trace)
+__aicore__ inline void groupedGemm(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch,
+                                GM_ADDR counts, StageTrace trace, Wave wave = {})
 {
-    if (!Replica && batch <= 10) project<K, N, 16>(x, sx, w, sw, y, batch, counts, trace);
-    else if (!Replica && batch == 60) project<K, N, 64>(x, sx, w, sw, y, batch, counts, trace);
-    else if constexpr (N == 2 * I) project<K, N, PairRows>(x, sx, w, sw, y, batch, counts, trace);
-    else project<K, N, 256>(x, sx, w, sw, y, batch, counts, trace);
+    if (!Replica && batch <= 10) project<K, N, 16>(x, sx, w, sw, y, batch, counts, trace, wave);
+    else if (!Replica && batch == 60) project<K, N, 64>(x, sx, w, sw, y, batch, counts, trace, wave);
+    else if constexpr (N == 2 * I) project<K, N, PairRows>(x, sx, w, sw, y, batch, counts, trace, wave);
+    else project<K, N, 256>(x, sx, w, sw, y, batch, counts, trace, wave);
 }
 }  // namespace MegaMoeImpl::EP64

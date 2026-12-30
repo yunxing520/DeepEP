@@ -1,0 +1,123 @@
+#pragma once
+
+#include "layout.hpp"
+
+namespace MegaMoeImpl::EP64 {
+#ifdef __NPU_DEVICE__
+#define EP64_INLINE __aicore__ inline
+#else
+#define EP64_INLINE inline
+#endif
+
+// Local source first. Group IDs are relative to the expert host, while
+// packet addresses and final reduction order always use absolute hosts.
+EP64_INLINE constexpr uint32_t sourceHost(uint32_t host, uint32_t group)
+{
+    return (host + group) % Hosts;
+}
+
+EP64_INLINE constexpr uint32_t alignRows(uint32_t count, uint32_t unit)
+{
+    return (count + unit - 1) / unit * unit;
+}
+
+constexpr uint32_t ShortRows = 48;
+
+struct SourceSpan {
+    uint32_t row, count, firstPair, capacity;
+
+    EP64_INLINE uint32_t end() const { return row + capacity; }
+
+    EP64_INLINE uint64_t packed() const
+    {
+        return uint64_t(row) | (uint64_t(count) << 16) | (uint64_t(firstPair) << 32) | (uint64_t(capacity) << 48);
+    }
+
+    EP64_INLINE static SourceSpan unpack(uint64_t word)
+    {
+        return {uint32_t(word & 65535), uint32_t((word >> 16) & 65535),
+                uint32_t((word >> 32) & 65535), uint32_t(word >> 48)};
+    }
+};
+
+static_assert(WaveRows < 65536 && MaxGroupPairs < 65536);
+// Reserve room for a second hot span without requiring its histogram.
+// Splitting an expert at an M16 boundary costs at most one extra block.
+// A mismatched second group always fits in the remaining compact tail.
+constexpr uint32_t SpareRows = WaveRows - Rows - 16 * Experts;
+EP64_INLINE SourceSpan placeSpan(uint32_t& cursor, uint32_t& pair, uint32_t& spare, uint32_t count,
+                                 bool second, SourceSpan previous)
+{
+    uint32_t row = cursor;
+    uint32_t capacity = alignRows(count, 16);
+    if (!second) {
+        uint32_t extra = 0;
+        if (count && count <= ShortRows) extra = PairRows - capacity;
+        else if (count && count <= PairRows) extra = 256 - capacity;
+        else if (count) {
+            // Allow five additional M16 blocks of inter-host skew, up
+            // to the mean per-rank contribution of one BS448 host.
+            constexpr uint32_t margin = 5 * 16;
+            constexpr uint32_t limit = 448 * TopK / Hosts;
+            extra = capacity + margin < limit ? capacity + margin : limit;
+        }
+        if (extra > spare) extra = spare;
+        spare -= extra;
+        capacity += extra;
+        cursor += capacity;
+    } else {
+        // Two short spans can share one FC1 invocation, including an
+        // unaligned internal boundary. Every independent tile starts at M16.
+        const bool compact = previous.count <= ShortRows && previous.count + count <= PairRows;
+        const uint32_t append = previous.row + (compact ? previous.count : alignRows(previous.count, 16));
+        if (append + count <= previous.end()) row = append;
+        else cursor += alignRows(count, 16);
+    }
+    const SourceSpan span{row, count, pair, capacity};
+    pair += (count + PairRows - 1) / PairRows * PairColumns;
+    return span;
+}
+
+EP64_INLINE bool contiguous(SourceSpan a, SourceSpan b)
+{
+    return a.count && b.count && (b.row == a.row + a.count ||
+                                   b.row == a.row + alignRows(a.count, 16));
+}
+
+// Keep every internal M boundary aligned. Spread the short tail across
+// the tiles of a hot expert, retaining the original number of jobs.
+EP64_INLINE constexpr uint32_t tileStart(uint32_t rows, uint32_t parts, uint32_t index)
+{
+    return index == parts ? rows : ((rows + 15) / 16 * index / parts) * 16;
+}
+
+EP64_INLINE constexpr uint32_t stripeWorkers(uint32_t stripe)
+{
+    return (Cubes + Stripes - 1 - stripe) / Stripes;
+}
+
+EP64_INLINE constexpr uint32_t stripeWorker(uint32_t stripe, uint32_t index)
+{
+    return stripe + index * Stripes;
+}
+
+// A token is indivisible. Include the INT8 encode cost as well as the
+// number of BF16 reads so clustered P99 hits do not all land on one AIV.
+EP64_INLINE constexpr uint32_t foldCost(uint32_t hits)
+{
+    return hits ? hits + 2 : 0;
+}
+
+template<class Costs>
+EP64_INLINE uint32_t splitStripe(const Costs& cumulative, uint32_t length,
+                                uint32_t workers, uint32_t part)
+{
+    if (part == workers) return length;
+    const uint32_t target = (cumulative[length] * part + workers / 2) / workers;
+    uint32_t stop = 0;
+    while (stop < length && cumulative[stop] < target) ++stop;
+    return stop;
+}
+
+#undef EP64_INLINE
+}  // namespace MegaMoeImpl::EP64

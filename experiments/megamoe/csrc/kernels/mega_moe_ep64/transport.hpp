@@ -22,6 +22,7 @@ static_assert(MaxFirstTiles <= 18 * Cubes && MaxSecondTiles <= 24 * Cubes);
 
 __aicore__ inline uint32_t pairTraceSlot(uint32_t tile)
 {
+    if constexpr (HostFold) return 32 + 3 * tile;
     return tile < 17 ? 48 + 3 * tile : 125;
 }
 
@@ -142,22 +143,21 @@ struct Gateway {
     // A rank is the gateway for its device index on each of the other three
     // hosts. One AIV owns a (peer, QP) pair through PUT, commit and CQ drain.
     template<bool Return>
-    __aicore__ inline void exchange(uint32_t packets = 0, uint32_t wave = 0) const
+    __aicore__ inline void exchange(uint32_t packets = 0) const
     {
         const uint32_t remote = worker / Stripes;
         if (remote >= Hosts || remote == host()) return;
         const uint32_t peer = remote * Lanes + lane(), stripe = worker % Stripes;
         if (stripe >= activeStripes(batch)) return;
         if (Return && stripe * stripeTokens(batch) >= batch) return;
-        if (HostFold && stripe / (Stripes / 2) != wave) return;
+
         const auto packet = transfer(Return, host(), remote, stripe, batch, packets);
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
         RocePutBytes(base + packet.dst, base + packet.src, packet.bytes, peer, scratch, stripe + 1);
         RocePublishCommit(base + packet.commit, base + Sequence, peer, scratch, stripe + 1);
         if constexpr (!Replica) RoceFinishOutstanding(peer, scratch, stripe + 1);
-        if (HostFold && !Return && wave == 1) return;
+        if constexpr (HostFold) return;
         trace.event(Return ? 33 : 25);
-        if constexpr (HostFold && Return) return;
         RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
                        epoch, peer, scratch, stripe + 1);
     }
@@ -171,26 +171,6 @@ struct Gateway {
         if (remote >= Hosts || remote == host() || stripe >= activeStripes(batch)) return;
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
         RoceFinishOutstanding(remote * Lanes + lane(), scratch, stripe + 1);
-    }
-
-    // The second half is in flight during the first gather and FC1. Consume
-    // it only after the four receive commits and a separate local handshake.
-    __aicore__ inline void finishInputs() const
-    {
-        const uint32_t remote = worker / Stripes, stripe = worker % Stripes;
-        if (remote < Hosts && remote != host() && stripe >= Stripes / 2) {
-            const auto packet = transfer(false, host(), remote, stripe, batch, 0);
-            auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
-            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
-                           epoch, remote * Lanes + lane(), scratch, stripe + 1);
-        }
-        SyncAll<true>();
-        if (worker < Lanes && worker != lane()) {
-            const auto route = localRoute(rank, 2 * Lanes + worker);
-            signal(route, route.commit);
-            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + route.wait), epoch, route.peer);
-        }
-        SyncAll<true>();
     }
 
     // Only after all required RoCE stripes arrive may local peers start their GETs.
@@ -260,6 +240,15 @@ struct Gateway {
         DataCopy(gm<uint32_t>(meta + first * TopK * 4), records, length * TopK);
     }
 
+    __aicore__ inline void publishEpoch() const
+    {
+        auto seq = ub<uint32_t>(0, 8);
+        seq.SetValue(0, epoch);
+        fence<HardEvent::S_MTE3>();
+        DataCopy(gm<uint32_t>(base + Sequence), seq, 8);
+        fence<HardEvent::MTE3_S>();
+    }
+
     __aicore__ inline void publish(GM_ADDR x, GM_ADDR xScale, GM_ADDR ids, GM_ADDR weights) const
     {
         auto* packet = base + Inputs + host() * InputBytes;
@@ -271,9 +260,6 @@ struct Gateway {
             // columns remain K-contiguous for the two CATLASS input layouts.
             const uint32_t first = batch * worker / metadataWorker;
             const uint32_t rows = batch * (worker + 1) / metadataWorker - first;
-            // Split at an exact worker boundary. Each half contains payload,
-            // IDs and coefficients, so either can be consumed independently.
-            if (HostFold && worker >= metadataWorker / 2) packet += batch / 2 * RouteBytes;
             if (rows) {
                 auto tmp = ub<uint8_t>(0, rows * PayloadBytes);
                 DataCopy(tmp, gm<uint8_t>(x + first * CodeBytes),
@@ -290,34 +276,28 @@ struct Gateway {
         } else if (worker < metadataWorker) {
             const auto part = inputSlice(batch * ScaleBytes, worker - CodeWorkers, ScaleWorkers);
             copy(scales + part.offset, xScale + part.offset, part.bytes);
-        } else if (HostFold && worker < metadataWorker + 2) {
-            const uint32_t half = batch / 2;
-            const uint32_t wave = worker - metadataWorker;
-            auto* route = packet + wave * half * TokenBytes + half * PayloadBytes;
-            copy(route, ids + wave * half * TopK * 4, half * TopK * 4);
-            copy(route + half * TopK * 4, weights + wave * half * TopK * 4, half * TopK * 4);
-        } else if (worker == metadataWorker && !Replica) {
+        } else if (worker == metadataWorker && (HostFold || !Replica)) {
             copy(meta, ids, batch * TopK * sizeof(uint32_t));
         } else if (worker == metadataWorker + 1) {
             copy(meta + batch * TopK * sizeof(uint32_t), weights, batch * TopK * sizeof(float));
-        } else if (worker == metadataWorker + 2) {
-            auto seq = ub<uint32_t>(0, 8);
-            seq.SetValue(0, epoch);
-            fence<HardEvent::S_MTE3>();
-            DataCopy(gm<uint32_t>(base + Sequence), seq, 8);
+        } else if (!HostFold && worker == metadataWorker + 2) {
+            publishEpoch();
         }
         if (Replica && !HostFold && worker < activeStripes(batch)) publishRoutes(ids, meta);
         PipeBarrier<PIPE_ALL>();
-        trace.event(24);
+        if constexpr (!HostFold) trace.event(24);
         SyncAll<true>();
+        if constexpr (HostFold) {
+            // Packing also fences all reads of the previous generation.
+            // Only QP owners and AIV0 (cube launch) need the new value.
+            if (worker == metadataWorker + 2) publishEpoch();
+            else if (worker % 2 == 0 || worker / 2 < Lanes)
+                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + Sequence), epoch, rank);
+            trace.mark(1);
+            return;
+        }
         trace.mark(1);
         exchange<false>();
-        if constexpr (HostFold) {
-            trace.event(45);
-            SyncAll<true>();
-            trace.event(46);
-            exchange<false>(0, 1);
-        }
         trace.mark(2);
         publishInputs();
         trace.mark(3);

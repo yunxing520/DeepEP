@@ -139,17 +139,6 @@ constexpr uint32_t Returned = Inputs + Hosts * InputBytes;
 constexpr uint32_t Inbox = Returned + Hosts * PartialBytes;
 constexpr uint32_t Send = Inbox + Hosts * PartialBytes;
 constexpr uint32_t Dispatch = Send + Rows * PacketBytes;
-// Each wave owns its BF16 result until every gateway finishes its reads.
-constexpr uint32_t SecondDown = Returned;
-// W2 FC1 consumes its input before FC2 overwrites this storage.
-constexpr uint32_t SecondDispatch = SecondDown;
-constexpr uint32_t WaveCounts = Inbox;
-static_assert(SecondDispatch + Rows * PayloadBytes <= WaveCounts);
-constexpr uint32_t HostSend = Send;
-constexpr uint32_t HostInbox = HostSend + Hosts * MaxBatch * PacketBytes;
-static_assert(SecondDown + Rows * H * 2 <= WaveCounts);
-static_assert(WaveCounts + 128 <= HostSend);
-static_assert(!HostFold || HostInbox + Hosts * MaxBatch * PacketBytes <= Dispatch);
 constexpr uint32_t DispatchScale = Dispatch + Rows * H / 2;
 constexpr uint32_t Hidden = DispatchScale + Rows * ScaleBytes;
 constexpr uint32_t HiddenScale = Hidden + Rows * I / 2;
@@ -161,8 +150,37 @@ constexpr uint32_t ReceivePlan = FoldPlan + Hosts * MaxBatch * sizeof(uint32_t);
 static_assert(2 * Hosts * MaxBatch <= MaxSlots);
 constexpr uint32_t ReplicaWorkspaceBytes = 272U << 20;
 constexpr uint32_t WorkspaceBytes = Replica ? ReplicaWorkspaceBytes : 208U << 20;
-constexpr uint32_t HistogramReady = FoldPlan + MaxSlots * sizeof(uint32_t);
-static_assert(HistogramReady + Cubes * Line <= WorkspaceBytes);
+// Host folding uses a different layout after Inputs. A source host can
+// start before its partner is available. The first group reserves room
+// for appending expert rows from the second source.
+constexpr uint32_t WaveRows = Rows + Experts * 256;
+constexpr uint32_t HostSend = Returned;
+constexpr uint32_t HostInbox = HostSend + Hosts * MaxBatch * PacketBytes;
+constexpr uint32_t WaveInput = HostInbox + Hosts * MaxBatch * PacketBytes;
+constexpr uint32_t WaveHidden = WaveInput + 2 * WaveRows * PayloadBytes;
+constexpr uint32_t WaveScale = WaveHidden + 2 * WaveRows * I / 2;
+constexpr uint32_t WaveDown = WaveScale + 2 * WaveRows * I / ScaleGroup;
+constexpr uint32_t WaveMap = WaveDown + 2 * WaveRows * H * 2;
+constexpr uint32_t WaveSlots = WaveMap + World * MetadataStride;
+constexpr uint32_t WaveReceive = WaveSlots + Hosts * MaxBatch * 4;
+constexpr uint32_t WaveHist = WaveReceive + Hosts * MaxBatch * 4;
+constexpr uint32_t WaveCounts = WaveHist + Hosts * Cubes * 64;
+constexpr uint32_t WavePlans = WaveCounts + Hosts * 64;
+constexpr uint32_t WaveCuts = WavePlans + Hosts * 256;
+constexpr uint32_t WaveFlags = (WaveCuts + Hosts * Stripes * 64 + Line - 1) / Line * Line;
+constexpr uint32_t MaxGroupPairs = (Rows / PairRows + Experts) * PairColumns;
+constexpr uint32_t InputReady = WaveFlags;
+constexpr uint32_t HistogramReady = InputReady + Hosts * Lanes * Line;
+constexpr uint32_t GatherReady = HistogramReady + Hosts * Cubes * Line;
+constexpr uint32_t GroupReady = GatherReady + Hosts * Cubes * Line;
+constexpr uint32_t PairReady = GroupReady + Hosts * Line;
+constexpr uint32_t CubeReady = PairReady + Hosts * MaxGroupPairs * Line;
+constexpr uint32_t DownReady = CubeReady + 2 * Cubes * Line;
+constexpr uint32_t PlanReady = DownReady + 2 * Lanes * Line;
+constexpr uint32_t FoldReady = PlanReady + Hosts * Stripes * Line;
+constexpr uint32_t StripeReady = FoldReady + Hosts * Cubes * Line;
+constexpr uint32_t WaveEnd = StripeReady + Hosts * Stripes * Line;
+static_assert(!HostFold || WaveEnd <= ReplicaWorkspaceBytes - 2 * World * Line);
 static_assert(Hosts * Stripes <= Vectors && Lanes <= Vectors);
 static_assert(TokenBytes == 2240 && PacketBytes == 4160);
 
@@ -183,6 +201,20 @@ constexpr LocalRoute localRoute(uint32_t rank, uint32_t source)
             ReturnFlags + (qp * Lanes + rank % Lanes) * Line, ReturnFlags + source * Line};
 }
 
+// Four stripes have four producers and four have three. Match their
+// token windows to producer counts, with 8-token boundaries for DMA.
+#ifdef __NPU_DEVICE__
+__aicore__
+#endif
+constexpr uint32_t stripeBegin(uint32_t batch, uint32_t stripe)
+{
+    const uint32_t extra = Cubes % Stripes;
+    const uint32_t preceding = stripe * (Cubes / Stripes) + (stripe < extra ? stripe : extra);
+    return ((batch / 8 * preceding + Cubes / 2) / Cubes) * 8;
+}
+
+constexpr uint32_t MaxStripeTokens = ((MaxBatch / 8 * ((Cubes + Stripes - 1) / Stripes) + Cubes - 1) / Cubes) * 8;
+
 struct Transfer {
     uint32_t src, dst, bytes, commit, wait;
 };
@@ -198,7 +230,7 @@ constexpr Transfer transfer(bool returning, uint32_t host, uint32_t remote, uint
     const uint32_t group = activeStripes(batch) * Line;
     const uint32_t inputChunk = (batch * TokenBytes + group - 1) / group * Line;
     if (HostFold && returning) {
-        const uint32_t first = stripe * stripeTokens(batch);
+        const uint32_t first = stripeBegin(batch, stripe);
         const uint32_t flags = NetworkFlags + (Hosts * Stripes + stripe) * Line;
         return {HostSend + (remote * MaxBatch + first) * PacketBytes,
                 HostInbox + (host * MaxBatch + first) * PacketBytes, packets * PacketBytes,
