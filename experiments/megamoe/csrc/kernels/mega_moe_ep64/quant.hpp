@@ -129,10 +129,14 @@ __simd_vf__ inline void padScales(__ubuf__ int32_t* src, __ubuf__ int32_t* dst)
 }
 
 // Each FC1 pair yields one independent H256 group per valid row.
-// At most 16 rows fit one vector of 128 scale exponents.
-constexpr uint32_t QuantRows = 16;
+// Each vector holds 16 rows of eight scale exponents. Up to two
+// vectors fit below the paired Gate/Up workspace. The full 32-row
+// mode shares the output bank, retaining overlap with rotation.
+constexpr uint32_t QuantRows = HostFold ? 24 : 16;
 constexpr uint32_t ScalePerBlock = Rotation / ScaleGroup;
-static_assert(QuantRows * ScalePerBlock == 128);
+constexpr uint32_t HiddenOffset = HostFold ? 512 : 8192;
+constexpr uint32_t QuantBanks = QuantRows > 24 ? 1 : 2;
+static_assert(QuantRows <= 32 && ScalePerBlock == 8);
 
 __aicore__ inline void quantizeRotated(AscendC::LocalTensor<bfloat16_t> input, uint16_t rows,
                                       GM_ADDR data, GM_ADDR scales, uint32_t bank)
@@ -140,23 +144,27 @@ __aicore__ inline void quantizeRotated(AscendC::LocalTensor<bfloat16_t> input, u
     using namespace AscendC;
     auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(input.GetPhyAddr());
     constexpr uint32_t packedBytes = QuantRows * Rotation / 2;
-    static_assert(16384 + 2 * packedBytes <= 20480);
-    static_assert(!HostFold || 22528 + 2 * QuantRows * 32 <= PairUB);
-    auto packed = ub<uint8_t>(16384 + bank * packedBytes, packedBytes);
-    auto sf = ub<uint8_t>(20480, 256);
-    auto* peak = reinterpret_cast<__ubuf__ uint16_t*>(20992);
-    auto* inverse = reinterpret_cast<__ubuf__ uint16_t*>(21504);
+    constexpr uint32_t packedStart = HiddenOffset + QuantRows * Rotation * sizeof(bfloat16_t);
+    static_assert(packedStart + QuantBanks * packedBytes <= 20992);
+    static_assert(!HostFold || 22528 + QuantBanks * 1024 <= PairUB);
+    if constexpr (QuantBanks == 1) bank = 0;
+    auto packed = ub<uint8_t>(packedStart + bank * packedBytes, packedBytes);
+    auto sf = ub<uint8_t>(20992, 512);
+    auto* peak = reinterpret_cast<__ubuf__ uint16_t*>(21504);
+    auto* inverse = reinterpret_cast<__ubuf__ uint16_t*>(22016);
     MxQuant::ComputeGroupMaxExp(src, peak, rows * Rotation, rows);
     PipeBarrier<PIPE_V>();
     MxQuant::ComputeMxScale<fp4x2_e2m1_t>(peak, reinterpret_cast<__ubuf__ uint16_t*>(sf.GetPhyAddr()),
-                                          inverse, rows * ScalePerBlock, 1);
+                                          inverse, rows * ScalePerBlock, (rows + 15) / 16);
     PipeBarrier<PIPE_V>();
     // Only the packed data and the padded scale array are MTE3 sources.
     // Overlap the next SwiGLU, butterfly and exponent reduction with DMA.
     if constexpr (HostFold) WaitFlag<HardEvent::MTE3_V>(bank);
-    auto padded = ub<uint8_t>(22528 + bank * QuantRows * 32, QuantRows * 32);
-    asc_vf_call<padScales>(reinterpret_cast<__ubuf__ int32_t*>(sf.GetPhyAddr()),
-                           reinterpret_cast<__ubuf__ int32_t*>(padded.GetPhyAddr()));
+    auto padded = ub<uint8_t>(22528 + bank * 1024, 1024);
+    for (uint32_t row = 0; row < rows; row += 16) {
+        asc_vf_call<padScales>(reinterpret_cast<__ubuf__ int32_t*>(sf.GetPhyAddr()) + row * 2,
+                               reinterpret_cast<__ubuf__ int32_t*>(padded.GetPhyAddr()) + row * 8);
+    }
     fence<HardEvent::V_MTE3>();
     DataCopyPad(gm<uint8_t>(scales), padded,
                 DataCopyExtParams{rows, ScalePerBlock, 0, I / ScaleGroup - ScalePerBlock, 0});

@@ -365,7 +365,7 @@ struct Router : Gateway {
         const uint32_t subBlock = worker % 2;
         const uint32_t empty = subBlock * SecondAiv | PairEmpty;
         if (HostFold && subBlock) return;
-        auto hidden = ub<bfloat16_t>(8192, QuantRows * Rotation);
+        auto hidden = ub<bfloat16_t>(HiddenOffset, QuantRows * Rotation);
         Activation::GatedActivationTileContext<bfloat16_t> tile{};
         tile.output = reinterpret_cast<__ubuf__ bfloat16_t*>(hidden.GetPhyAddr());
         tile.inputRowStrideElements = PairStride;
