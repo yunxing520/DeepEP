@@ -185,7 +185,12 @@ def core_events(row, cube, host_fold, states):
                         until(detail, '读取归并计划和槽位', 'route')
                         if row[detail + 1]:
                             until(detail + 1, '首块路由与等待所需 FC2 行', 'wait')
-                        until(detail + 2, '读取映射、拉取 BF16、加权与 INT8 编码', 'fold')
+                        if row[96 + group] and row[124 + group]:
+                            until(96 + group, '读取逆映射', 'transfer')
+                            until(124 + group, '首批 BF16 行读取与系数准备', 'transfer')
+                            until(detail + 2, '加权与 INT8 编码、后续行读取及写回', 'fold')
+                        else:
+                            until(detail + 2, '读取映射、拉取 BF16、加权与 INT8 编码', 'fold')
 
                 for group, slot in ((1, 20), (2, 24), (3, 25)):
                     if activation and group == 1:

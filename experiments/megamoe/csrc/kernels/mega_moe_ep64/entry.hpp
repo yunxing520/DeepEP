@@ -805,6 +805,8 @@ struct Router : Gateway {
             DataCopy(map, gm<uint32_t>(maps), DataCopyParams{Lanes, static_cast<uint16_t>(entries / 8),
                      static_cast<uint16_t>(MetadataStride / 32 - entries / 8), 0});
             fence<HardEvent::MTE2_S>();
+            if constexpr (TraceWords == 256)
+                if (first == begin) trace.event(96 + group);
             for (uint32_t slot = 0; slot < 2; ++slot) {
                 SetFlag<HardEvent::V_S>(slot);
                 SetFlag<HardEvent::V_MTE2>(slot);
@@ -827,6 +829,14 @@ struct Router : Gateway {
                     auto* src = reinterpret_cast<GM_ADDR>(peers[laneId]) + row * H * 2;
                     DataCopy(rows[(hit - baseHit) * H], gm<bfloat16_t>(src), H);
                     coeff.SetValue(hit - baseHit, weights.GetValue(index));
+                }
+                if constexpr (TraceWords == 256) {
+                    if (first == begin && !start) {
+                        // Only the first bank has no previous vector work
+                        // to overlap. Sample it without draining later banks.
+                        fence<HardEvent::MTE2_S>();
+                        trace.event(124 + group);
+                    }
                 }
                 fence<HardEvent::MTE2_V>();
                 fence<HardEvent::S_V>();
