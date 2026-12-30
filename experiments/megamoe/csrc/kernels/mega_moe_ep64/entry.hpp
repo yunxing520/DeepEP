@@ -469,6 +469,8 @@ struct Router : Gateway {
             const auto gate = transfer(false, host(), source, slice.stripe % LaunchStripes, batch, 0);
             RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + gate.wait), epoch, source * Lanes + lane());
         }
+        RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + PackReady +
+                       (MetadataPackers + slice.stripe) * Line), epoch, rank);
         trace.event(96);
         queue(slice).exchange<false>();
         trace.event(97);
@@ -540,9 +542,6 @@ struct Router : Gateway {
             trace.event(120 + group);
             trace.event(detail);
             wave.publish(InputStripeReady, slice.owner());
-        } else if (group == 0 && id < Lanes) {
-            trace.event(detail);
-            announce(InputReady, 0, 0);
         }
         trace.event(event);
         constexpr uint32_t entries = 4096;
@@ -565,7 +564,6 @@ struct Router : Gateway {
         uint64_t markers[maxPieces], addresses[maxPieces];
         // Keep the prefix order deterministic when the NICs deliver
         // stripes in a different order.
-        uint32_t previousPeer = InvalidSlot;
         for (uint32_t start = first; start < first + length;) {
             const uint32_t piece = start / width;
             const uint32_t peer = host() * Lanes + piece / segment.count;
@@ -575,28 +573,20 @@ struct Router : Gateway {
             const uint32_t t = start % width;
             const uint32_t left = first + length - start;
             const uint32_t rows = width - t < left ? width - t : left;
-            if (!group && peer != previousPeer) {
-                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + InputReady +
-                               (peer % Lanes) * Line), epoch, peer);
-                previousPeer = peer;
-            }
             auto* ptr = peerBase(peer);
             const uint32_t token = stripeBegin(batch, slice.stripe);
             auto* input = ptr + Inputs + source * InputBytes + token * TokenBytes;
             inputs[segments] = reinterpret_cast<uint64_t>(input + width * RouteBytes + t * PayloadBytes);
             maps[segments] = reinterpret_cast<uint64_t>(ptr + WaveMap +
                 (source * Lanes + lane()) * MetadataStride + (token + t) * TopK * 4);
-            auto* route = input + t * TopK * 4;
-            if (group) {
-                addresses[segments] = reinterpret_cast<uint64_t>(route);
-                markers[segments] = reinterpret_cast<uint64_t>(ptr + InputStripeReady + slice.owner() * Line);
-            } else {
-                DataCopy(ids[(start - first) * TopK], gm<uint32_t>(route), rows * TopK);
-            }
+            addresses[segments] = reinterpret_cast<uint64_t>(input + t * TopK * 4);
+            const uint32_t marker = group ? InputStripeReady + slice.owner() * Line
+                                          : PackReady + (MetadataPackers + slice.stripe) * Line;
+            markers[segments] = reinterpret_cast<uint64_t>(ptr + marker);
             start += rows;
             spans[++segments] = start - first;
         }
-        if (group) {
+        {
             uint32_t pending = (1U << segments) - 1;
             const uint64_t start = GetSystemCycle();
             while (pending) {
@@ -1059,7 +1049,7 @@ struct Router : Gateway {
             queue(remoteSlice(worker / 2)).retire();
         trace.event(114);
         releaseReaders();
-        PipeBarrier<PIPE_ALL>();
+        fence<HardEvent::MTE3_S>();
         trace.mark(23);
     }
 
@@ -1156,11 +1146,13 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
 #endif
 #ifdef __DAV_C310_VEC__
     if constexpr (Replica) {
-        // A captured graph replays the same launch arguments. Advance the
-        // generation on device, before publish overwrites the previous value.
-        epoch = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(base + Sequence)) + 1;
+        // Each AIV owns one persistent generation line. Reading the prior
+        // generation cannot race a different AIV publishing the new one.
+        auto* credit = reinterpret_cast<__gm__ uint32_t*>(base + PackReady + GetBlockIdx() * Line);
+        epoch = asc_load_dev(credit) + 1;
         if (!epoch) trap();
         if constexpr (!HostFold) {
+            WriteGmBypassDCache(credit, epoch);
             trace.event(22);
             SyncAll<true>();
             trace.event(23);

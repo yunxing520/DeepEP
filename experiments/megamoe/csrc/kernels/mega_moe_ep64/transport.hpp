@@ -284,6 +284,10 @@ struct Gateway {
         auto* meta = scales + batch * ScaleBytes;
         constexpr uint32_t metadataWorker = CodeWorkers + ScaleWorkers;
         if constexpr (HostFold) {
+            if (worker == metadataWorker + 2) {
+                publishEpoch();
+                fence<HardEvent::S_MTE2>();
+            }
             // Six packers per QP, plus one for its ID and weight arrays.
             constexpr uint32_t packers = Vectors / Stripes - 1;
             const uint32_t stripe = worker % Stripes, part = worker / Stripes;
@@ -317,24 +321,29 @@ struct Gateway {
         } else if (!HostFold && worker == metadataWorker + 2) {
             publishEpoch();
         }
-        if (Replica && !HostFold && worker < activeStripes(batch)) publishRoutes(ids, meta);
-        PipeBarrier<PIPE_ALL>();
-        if constexpr (!HostFold) trace.event(24);
-        SyncAll<true>();
         if constexpr (HostFold) {
-            // Packing also fences all reads of the previous generation.
-            // Only QP owners and AIV0 (cube launch) need the new value.
-            if (worker == metadataWorker + 2) publishEpoch();
-            else if (worker % 2 == 0 || worker / 2 < RemoteHosts * Stripes)
+            // The metadata packer commits one stripe as soon as its six
+            // data producers finish. Other QPs advance independently.
+            fence<HardEvent::MTE3_S>();
+            if (worker >= MetadataPackers) {
+                for (uint32_t i = worker % Stripes; i < MetadataPackers; i += Stripes)
+                    RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + PackReady + i * Line), epoch, rank);
+            }
+            WriteGmBypassDCache(reinterpret_cast<__gm__ uint32_t*>(base + PackReady + worker * Line), epoch);
+            if (worker % 2 == 0 || worker / 2 < RemoteHosts * Stripes)
                 RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + Sequence), epoch, rank);
             trace.mark(1);
-            return;
+        } else {
+            if (Replica && worker < activeStripes(batch)) publishRoutes(ids, meta);
+            PipeBarrier<PIPE_ALL>();
+            trace.event(24);
+            SyncAll<true>();
+            trace.mark(1);
+            exchange<false>();
+            trace.mark(2);
+            publishInputs();
+            trace.mark(3);
         }
-        trace.mark(1);
-        exchange<false>();
-        trace.mark(2);
-        publishInputs();
-        trace.mark(3);
     }
 };
 #endif

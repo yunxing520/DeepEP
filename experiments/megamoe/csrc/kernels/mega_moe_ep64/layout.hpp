@@ -191,8 +191,7 @@ constexpr uint32_t WavePlans = WaveCounts + Hosts * 64;
 constexpr uint32_t WaveCuts = WavePlans + Hosts * 256;
 constexpr uint32_t WaveFlags = (WaveCuts + Hosts * Stripes * CutEntries * 4 + Line - 1) / Line * Line;
 constexpr uint32_t MaxGroupPairs = (Rows / PairRows + Experts) * PairColumns;
-constexpr uint32_t InputReady = WaveFlags;
-constexpr uint32_t InputStripeReady = InputReady + Lanes * Line;
+constexpr uint32_t InputStripeReady = WaveFlags;
 constexpr uint32_t HistogramReady = InputStripeReady + RemoteHosts * Stripes * Line;
 constexpr uint32_t GatherReady = HistogramReady + Hosts * Cubes * Line;
 constexpr uint32_t LayoutReady = GatherReady + Hosts * Cubes * Line;
@@ -214,7 +213,12 @@ constexpr uint32_t RowReady = ColumnReady + DownPhases * ColumnSlots * Line;
 constexpr uint32_t SectorRows = 16;
 constexpr uint32_t WaveEnd = RowReady + 2 * (WaveRows / SectorRows) * Line;
 static_assert(WaveRows % SectorRows == 0 && DownColumns == 16);
-static_assert(!HostFold || WaveEnd <= ReplicaWorkspaceBytes - 2 * World * Line);
+// The generation of each packer spans both small and large replays.
+// Keep these lines at a fixed offset, below the calibration workspace.
+constexpr uint32_t PackReady = ReplicaWorkspaceBytes - (2 * World + Vectors) * Line;
+constexpr uint32_t MetadataPackers = Vectors - Stripes;
+static_assert(Vectors % Stripes == 0);
+static_assert(!HostFold || WaveEnd <= PackReady);
 static_assert(Hosts * Stripes <= Vectors && Lanes <= Vectors);
 static_assert(TokenBytes == 2240 && PacketBytes == 4160);
 
