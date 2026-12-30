@@ -173,7 +173,9 @@ struct Router : Gateway {
                 auto* meta = peerBase(route.peer) + route.input + batch * PayloadBytes;
                 DataCopy(ids, gm<uint32_t>(meta), batch * TopK);
             } else {
+                trace.event(39 + 2 * (source / Vectors));
                 drain(route);
+                trace.event(40 + 2 * (source / Vectors));
                 DataCopy(ids, gm<uint32_t>(base + route.metadata), batch * TopK);
                 DataCopy(weights, gm<float>(base + route.metadata + batch * TopK * 4), batch * TopK);
             }
@@ -231,6 +233,7 @@ struct Router : Gateway {
         PipeBarrier<PIPE_ALL>();
         trace.mark(4);
         SyncAll<true>();
+        trace.event(29);
         DataCopy(hist, gm<uint32_t>(base + Histogram), World * 16);
         fence<HardEvent::MTE2_S>();
         auto offsets = ub<uint32_t>(32768, 16);
@@ -333,6 +336,7 @@ struct Router : Gateway {
             for (uint32_t source = worker; source < World; source += Vectors)
                 drain(localRoute(rank, source));
         }
+        trace.event(30);
         for (uint32_t i = 0; i < copies; ++i) {
             const uint32_t pair = duplicates.GetValue(i);
             const uint32_t dst = pair >> 16, src = pair & 65535;
@@ -401,7 +405,12 @@ struct Router : Gateway {
         ProjectionJob block;
         uint64_t active = 0, rows = 0;
         for (uint32_t job = worker / 2 + subBlock * Cubes; cursor.next(job, block); job += Vectors) {
+            trace.event(48 + 3 * (job / Vectors));
             asc_sync_intra_wait(PIPE_MTE2, PairFull);
+#ifdef DEEPEP_EP64_CORE_TRACE
+            fence<HardEvent::MTE2_S>();
+            trace.event(49 + 3 * (job / Vectors));
+#endif
             fence<HardEvent::MTE2_V>();
 #ifdef DEEPEP_EP64_TRACE
             const auto startCycle = GetSystemCycle();
@@ -425,6 +434,7 @@ struct Router : Gateway {
 #ifdef DEEPEP_EP64_TRACE
             active += GetSystemCycle() - startCycle;
             rows += block.count;
+            trace.event(50 + 3 * (job / Vectors));
 #endif
         }
         trace.counter(19, active);
@@ -455,12 +465,15 @@ struct Router : Gateway {
             fence<HardEvent::MTE3_MTE2>();
         }
         PipeBarrier<PIPE_ALL>();
+        trace.event(36);
         SyncAll<true>();
+        trace.event(37);
         if (worker < Lanes && worker != lane()) {
             const auto route = localRoute(rank, worker);
             signal(route, route.commit);
             RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + route.wait), epoch, route.peer);
         }
+        trace.event(32);
         SyncAll<true>();
     }
 
@@ -510,6 +523,7 @@ struct Router : Gateway {
             }
         }
         PipeBarrier<PIPE_ALL>();
+        trace.event(34);
         SyncAll<true>();
     }
 
@@ -630,7 +644,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
 #ifdef __DAV_C310_CUBE__
     core += Vectors;
 #endif
-    trace.row = reinterpret_cast<__gm__ uint64_t*>(counts + 64) + core * 24;
+    trace.row = reinterpret_cast<__gm__ uint64_t*>(counts + 64) + core * TraceWords;
     trace.mark(0);
 #endif
 #ifdef __DAV_C310_VEC__
@@ -639,17 +653,20 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
         // generation on device, before publish overwrites the previous value.
         epoch = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(base + Sequence)) + 1;
         if (!epoch) trap();
+        trace.event(22);
         SyncAll<true>();
+        trace.event(23);
     }
     Router router{{base, rank, batch, epoch, static_cast<uint32_t>(GetBlockIdx()), trace}};
     router.publish(x, xScale, ids, weights);
     router.dispatch(counts);
 #endif
+    trace.event(38);
     rendezvous();
     trace.mark(8);
 #ifdef __DAV_C310_CUBE__
     constexpr auto scales = Replica ? Dispatch + CodeBytes : DispatchScale;
-    groupedGemm<H, 2 * I>(base + Dispatch, base + scales, w1, meta1, nullptr, batch, counts);
+    groupedGemm<H, 2 * I>(base + Dispatch, base + scales, w1, meta1, nullptr, batch, counts, trace);
 #elif defined(__DAV_C310_VEC__)
     router.activate(clamp, counts);
 #endif
@@ -657,7 +674,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
     rendezvous();
     trace.mark(10);
 #ifdef __DAV_C310_CUBE__
-    groupedGemm<I, H>(base + Hidden, base + HiddenScale, w2, meta2, base + Down, batch, counts);
+    groupedGemm<I, H>(base + Hidden, base + HiddenScale, w2, meta2, base + Down, batch, counts, trace);
 #elif defined(__DAV_C310_VEC__)
     const uint32_t packetCount = HostFold ? 0 : router.planReturns();
 #endif

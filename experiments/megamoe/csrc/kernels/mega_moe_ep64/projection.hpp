@@ -21,6 +21,10 @@ __aicore__ inline auto tensor(GM_ADDR ptr, Layout layout)
 // mailbox. Wait once per pair and publish only after the up store.
 struct PairDestination {
     uint32_t rows, subBlock, offset;
+#ifdef DEEPEP_EP64_CORE_TRACE
+    StageTrace trace;
+    uint32_t tile;
+#endif
 };
 
 constexpr AscendC::FixpipeConfig PairConfig{AscendC::CO2Layout::ROW_MAJOR, true};
@@ -29,7 +33,17 @@ struct PairStore {
     __aicore__ inline void operator()(const PairDestination& out, const TensorL0C& src, uint8_t unitFlag) const
     {
         const uint32_t target = out.subBlock * SecondAiv;
-        if (out.offset == 0) asc_sync_intra_wait(PIPE_FIX, target | PairEmpty);
+        if (out.offset == 0) {
+#ifdef DEEPEP_EP64_CORE_TRACE
+            out.trace.event(48 + 3 * out.tile);
+#endif
+            asc_sync_intra_wait(PIPE_FIX, target | PairEmpty);
+#ifdef DEEPEP_EP64_CORE_TRACE
+            AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+            out.trace.event(49 + 3 * out.tile);
+#endif
+        }
         AscendC::LocalTensor<bfloat16_t> dst(AscendC::TPosition::VECCALC,
             PairUB + out.offset * sizeof(bfloat16_t), PairRows * PairStride - out.offset);
         AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> params{};
@@ -54,7 +68,7 @@ struct PairedCopy : Base {
 // Both operands are K-contiguous E2M1, with one E8M0 byte per 32 K values.
 // Each tile spans all of K so the accumulator is rounded only once by FIX.
 template<uint32_t K, uint32_t N, uint32_t M>
-__aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch, GM_ADDR counts)
+__aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch, GM_ADDR counts, StageTrace trace)
 {
     using Arch = Catlass::Arch::Ascend950;
     using Row = Catlass::layout::RowMajor;
@@ -94,6 +108,10 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
             auto tsb = GetTile(sb, tla::MakeCoord(0, col), tla::MakeShape(K / 32, Rotation));
             if constexpr (first) {
                 PairDestination dst{block.count, (job / Cubes) % 2, half * Rotation};
+#ifdef DEEPEP_EP64_CORE_TRACE
+                dst.trace = trace;
+                dst.tile = job / Cubes;
+#endif
                 mm(ta, tb, dst, shape, tsa, tsb);
             } else {
                 auto c = tensor<bfloat16_t>(y, tla::MakeLayout<bfloat16_t, Row>(Rows, N));
@@ -101,19 +119,22 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
                 mm(ta, tb, tc, shape, tsa, tsb);
             }
         }
+        if constexpr (first) trace.event(50 + 3 * (job / Cubes));
+        else trace.event(100 + job / Cubes);
     }
     if constexpr (first) {
+        trace.event(35);
         asc_sync_intra_wait(PIPE_FIX, PairEmpty);
         asc_sync_intra_wait(PIPE_FIX, SecondAiv | PairEmpty);
     }
 }
 
 template<uint32_t K, uint32_t N>
-__aicore__ inline void groupedGemm(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch, GM_ADDR counts)
+__aicore__ inline void groupedGemm(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_ADDR y, uint32_t batch, GM_ADDR counts, StageTrace trace)
 {
-    if (!Replica && batch <= 10) project<K, N, 16>(x, sx, w, sw, y, batch, counts);
-    else if (!Replica && batch == 60) project<K, N, 64>(x, sx, w, sw, y, batch, counts);
-    else if constexpr (N == 2 * I) project<K, N, PairRows>(x, sx, w, sw, y, batch, counts);
-    else project<K, N, 256>(x, sx, w, sw, y, batch, counts);
+    if (!Replica && batch <= 10) project<K, N, 16>(x, sx, w, sw, y, batch, counts, trace);
+    else if (!Replica && batch == 60) project<K, N, 64>(x, sx, w, sw, y, batch, counts, trace);
+    else if constexpr (N == 2 * I) project<K, N, PairRows>(x, sx, w, sw, y, batch, counts, trace);
+    else project<K, N, 256>(x, sx, w, sw, y, batch, counts, trace);
 }
 }  // namespace MegaMoeImpl::EP64

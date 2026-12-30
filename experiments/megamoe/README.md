@@ -312,7 +312,9 @@ launch=(python -m torch.distributed.run --nnodes=4 --nproc-per-node=16 --node-ra
 
 省略 `--cache-library` 可单独验精度。性能模式按 BS 捕获图，两种路由复用原输入地址。每次回放按 L2 分核读、D2D、CMO、输入预取、64 KiB NOP、设备时钟等待、融合算子顺序执行。以放行到后继读时钟任务的间隔计时，包含任务切换开销。每次回放丢弃前三次调用，逐轮取 64 卡最大耗时，再统计 P50、P99 及 `64 × BS / 平均耗时`。`p99` 目录表示满足十项约束的合成非均衡路由，`p99_us` 是实测耗时分位数。
 
-加 `--trace` 可单独采集 28 个 AIC 和 56 个 AIV 的分段时间戳。将四机 `RUN_DIR` 中各 rank 的文件合并，运行 `python experiments/megamoe/scripts/plot_ep64.py "$RUN_DIR"` 生成 `stages.pdf` 和 `stages.json`。打点图以各阶段最晚完成时刻的差值表示耗时。正式时延和吞吐取关闭打点的 `performance.json`。
+`--host-fold` 在 BS448 和 BS512 启用主机聚合。每个目标主机按 TopK 顺序用 FP32 加权归并本机 BF16 专家输出，量化成 INT8 后回传，源卡按主机序累加。默认使用逐 rank 量化，两条路径对照同一份逐 rank Golden。
+
+加 `--trace` 可单独采集 28 个 AIC 和 56 个 AIV 的分段时间戳。将四机 `RUN_DIR` 中各 rank 的文件合并，运行 `python experiments/megamoe/scripts/plot_ep64.py "$RUN_DIR"` 生成交互式 stages.html、timeline.json、stages.pdf 和 stages.json。每次选用最接近全卡耗时 P50 的一次真实调用，所有卡共用此样本。逐核视图用斜纹标识显式等待和屏障，计算区间内仍可能存在硬件流水停顿。打点图以各阶段最晚完成时刻的差值表示耗时。正式时延和吞吐取关闭打点的 `performance.json`。
 
 ##### 每卡 10 个原始专家
 

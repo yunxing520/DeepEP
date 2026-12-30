@@ -48,7 +48,8 @@ void Ep64Forward(uint64_t address, uint64_t capacity, uint32_t epoch, float clam
     check(7, at::kByte, {slots, 4096, 1536 / 32});
     check(8, at::kBFloat16, {batch, 4096});
     const bool trace = tensors[9].numel() != 16;
-    check(9, at::kInt, {trace ? 16 + 84 * 24 * 2 : 16});
+    const bool detailed = tensors[9].numel() == 16 + 84 * 128 * 2;
+    check(9, at::kInt, {trace ? 16 + 84 * (detailed ? 128 : 24) * 2 : 16});
     if (epoch == 1) {
         if (host_fold) {
             const int first = aclshmem_my_pe() / 16 * 16;
@@ -62,7 +63,7 @@ void Ep64Forward(uint64_t address, uint64_t capacity, uint32_t epoch, float clam
                     "EP64 MXFP4 requires 28 AIC / 56 AIV and 248 KiB UB");
     }
     launch_ep64_jit(stream.stream(), reinterpret_cast<void*>(address), pointers, aclshmem_my_pe(),
-                    batch, epoch, clamp, shmemx_get_ffts_config(), slots == 11, trace, host_fold && batch >= 448);
+                    batch, epoch, clamp, shmemx_get_ffts_config(), slots == 11, trace, detailed, host_fold && batch >= 448);
 }
 }  // namespace
 

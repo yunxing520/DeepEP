@@ -43,39 +43,146 @@ def load_case(folder):
     counters = np.stack(counters, axis=1)
     if not (counters[..., 0].sum(2) * 6 == counters[..., 2].sum(2)).all():
         raise ValueError('Mismatch between routed rows and H256 activation jobs')
-    return stamps, counters
+    durations = np.concatenate([row['rank_max_us'] for row in reports['replay']])
+    return stamps, counters, durations
 
 
-def draw(folder, pdf):
-    stamps, counters = load_case(folder)
+def core_events(row, cube, host_fold, states):
+    # Time values are ns from the release on this device. Each record holds
+    # the interval end and an index into the shared activity dictionary.
+    result = [int(row[0])]
+
+    def until(slot, name, kind):
+        end = int(row[slot])
+        if end < result[-1]:
+            raise ValueError(f'Non-monotonic or missing timestamp {slot} for {name}')
+        state = states.setdefault((name, kind), len(states))
+        result.extend((state, end))
+
+    if not cube:
+        until(22, '初始化', 'control')
+        until(23, '等待序号同步', 'sync')
+        until(24, '打包输入与路由', 'route')
+        until(1, '等待打包完成', 'sync')
+        if row[25]:
+            until(25, 'RoCE 发送输入', 'transfer')
+            until(2, '等待远端输入', 'wait')
+        else:
+            until(2, '跳过输入发送', 'control')
+        until(26, '等待全部输入分片', 'sync')
+        if row[27]:
+            until(27, '通知本机输入就绪', 'transfer')
+            until(28, '等待本机输入就绪', 'wait')
+        else:
+            until(28, '输入控制', 'control')
+        until(3, '等待本机输入同步', 'sync')
+        for start in (39, 41):
+            if row[start]:
+                until(start, '路由扫描', 'route')
+                until(start + 1, '等待元数据 GET', 'wait')
+        until(4, '扫描与整理路由', 'route')
+        until(29, '等待直方图同步', 'sync')
+        until(5, '合并专家计数', 'route')
+        until(6, '拉取 MXFP4 行', 'transfer')
+        until(30, '等待 GET 完成', 'wait')
+        until(7, '复制重复命中', 'route')
+    until(38, '准备计算', 'control')
+    until(8, '等待 Dispatch 完成', 'sync')
+    for slot in range(48, 99, 3):
+        if not row[slot]:
+            break
+        until(slot, 'FC1 计算与发射' if cube else '激活准备', 'fc1' if cube else 'control')
+        until(slot + 1, '等待 AIV 释放缓冲' if cube else '等待 AIC 的 Gate / Up', 'pair')
+        until(slot + 2, 'FC1 与 FIX 写回' if cube else 'SwiGLU 与 H256 量化', 'fc1' if cube else 'activation')
+    if cube:
+        until(35, 'FC1 收尾', 'fc1')
+        until(9, '等待配对 AIV 收尾', 'pair')
+    else:
+        until(9, '激活收尾', 'control')
+    until(10, '等待 FC1 与量化同步', 'sync')
+    if cube:
+        for slot in range(100, 128):
+            if not row[slot]:
+                break
+            until(slot, 'FC2 分块计算', 'fc2')
+        until(11, 'FC2 收尾', 'fc2')
+    else:
+        until(11, '控制' if host_fold else '规划回传', 'control' if host_fold else 'route')
+    until(12, '等待 FC2 同步', 'sync')
+    if not cube:
+        if host_fold:
+            until(36, '交换 BF16 专家行', 'transfer')
+            until(37, '等待本卡发送完成', 'sync')
+            until(32, '本机贡献就绪握手', 'wait')
+            until(13, '等待本机全部贡献', 'sync')
+            until(34, '主机聚合与 INT8 量化', 'fold')
+        else:
+            until(13, '逐卡归并与 PUT', 'fold')
+            until(31, '发送完成通知', 'transfer')
+            until(32, '等待本机返回行', 'wait')
+        until(14, '等待本机回传同步', 'sync')
+        if row[33]:
+            until(33, 'RoCE 回传', 'transfer')
+            until(15, '等待远端回传', 'wait')
+        else:
+            until(15, '跳过回传发送', 'control')
+        until(16, '等待全部回传分片', 'sync')
+        until(21, '最终归并', 'fold')
+    until(17, '计算结束' if cube else '回收 CQ 与收尾', 'control' if cube else 'wait')
+    return result
+
+
+def core_sample(folder, sample, host_fold):
+    reports = json.loads((folder / 'diagnostics.json').read_text())
+    replay, call = divmod(sample, len(reports['replay'][0]['rank_max_us']))
+    states, ranks = {}, []
+    for rank in range(64):
+        with np.load(folder / 'trace' / f'rank_{rank}' / f'{replay}.npz') as archive:
+            stamps = archive['cycles'][call].astype(np.int64)
+            if stamps.shape[1] == 24:
+                return None
+            release = int(archive['release'][call])
+            rows = np.where(stamps, np.rint((stamps - release) * (1000 / archive['rate'])), 0)
+            tracks = [core_events(row, i >= 56, host_fold, states) for i, row in enumerate(rows)]
+            ranks.append(tracks[56:] + tracks[:56])
+    return dict(states=list(states), ranks=ranks, replay=replay, call=call + reports['discarded_per_replay'])
+
+
+def draw(folder, pdf, timelines, labels):
+    stamps, counters, durations = load_case(folder)
     frontier = stamps.max(axis=(1, 2))
     elapsed = frontier[:, -1]
-    order = elapsed.argsort()
-    typical, tail = order[len(order) // 2], order[-1]
+    # Choose a single measured invocation. Independent per-rank medians
+    # would destroy the ordering between the sending and receiving ranks.
+    median = float(np.median(durations))
+    typical = int(np.argmin(np.abs(durations - median)))
+    tail = int(durations.argmax())
+    latest = stamps[typical].max(axis=1)
+    timelines[folder.name] = dict(p50=median, sample=typical, measured=float(durations[typical]),
+                                   ranks=latest.round(3).tolist(), frontier=frontier[typical].round(3).tolist())
+    timelines[folder.name]['cores'] = core_sample(folder, typical, labels[8] == 'Host exchange')
     stages = np.diff(frontier, axis=-1)
     fig, axes = plt.subplots(2, 1, figsize=(13, 8), gridspec_kw={'height_ratios': [1, 3]})
     title = folder.name.replace('p99_', 'P99 routing   /   BS ').replace('balanced_', 'Balanced   /   BS ')
     fig.suptitle(f'EP64    {title}', x=.075, y=.965, ha='left', fontsize=19, weight='bold')
-    fig.legend([Patch(color=c) for c in COLORS], LABELS, loc='upper left', ncol=7,
+    fig.legend([Patch(color=c) for c in COLORS], labels, loc='upper left', ncol=7,
                frameon=False, bbox_to_anchor=(.067, .924), fontsize=10)
     ax = axes[0]
-    for y, index in enumerate([tail, typical]):
-        for start, value, color in zip(frontier[index], stages[index], COLORS):
-            ax.barh(y, value, left=start, height=.6, color=color)
-        ax.text(elapsed[index], y, f'  {elapsed[index]:.1f} µs', va='center')
-    ax.set_yticks([0, 1], ['Slowest', 'Median'])
-    ax.set_xlim(0, elapsed.max() * 1.14)
-    ax.set_title(f'Last core to reach each stage across 64 ranks    /    {len(order)} instrumented samples', loc='left')
+    for start, value, color in zip(frontier[typical], stages[typical], COLORS):
+        ax.barh(0, value, left=start, height=.6, color=color)
+    ax.text(elapsed[typical], 0, f'  {elapsed[typical]:.1f} µs', va='center')
+    ax.set_yticks([0], ['P50 sample'])
+    ax.set_xlim(0, elapsed[typical] * 1.14)
+    ax.set_title(f'Last core to reach each stage across 64 ranks    /    {len(durations)} samples    /    P50 {median:.2f} µs', loc='left')
     ax = axes[1]
-    latest = stamps[tail].max(axis=1)
     for i, color in enumerate(COLORS):
         ax.barh(np.arange(64), latest[:, i + 1] - latest[:, i], left=latest[:, i], height=.88, color=color)
-    ax.set_title('Slowest sample by rank', loc='left')
+    ax.set_title(f'P50 sample by rank    /    call {typical + 1} · {durations[typical]:.2f} µs', loc='left')
     ax.set_xlabel('Time from device release (µs)')
     ax.set_ylabel('Rank')
     ax.set_yticks([0, 8, 16, 24, 32, 40, 48, 56, 63])
     ax.set_ylim(64, -1)
-    ax.set_xlim(0, elapsed.max() * 1.14)
+    ax.set_xlim(0, elapsed[typical] * 1.14)
     for plot in axes:
         plot.spines[['top', 'right', 'left']].set_visible(False)
         plot.tick_params(axis='y', length=0)
@@ -85,21 +192,33 @@ def draw(folder, pdf):
     pdf.savefig(fig)
     plt.close(fig)
     active = counters[..., 2] > 0
-    return dict(samples=len(order), typical_us=dict(zip(LABELS, stages[typical])),
-                slowest_us=dict(zip(LABELS, stages[tail])), average_us=dict(zip(LABELS, stages.mean(0))),
+    return dict(samples=len(durations), p50_us=median, sample_index=typical, sample_us=float(durations[typical]),
+                typical_us=dict(zip(labels, stages[typical])), slowest_us=dict(zip(labels, stages[tail])),
+                average_us=dict(zip(labels, stages.mean(0))),
                 mean_active_aiv=active.sum(axis=2).mean(),
                 max_activation_rows=int(counters[..., 2].max()),
-                slowest_rank=int(latest[:, -1].argmax()))
+                p50_last_rank=int(latest[:, -1].argmax()), slowest_rank=int(stamps[tail, :, :, -1].max(1).argmax()))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('results', type=Path)
     args = parser.parse_args()
-    report = {}
+    report, timelines = {}, {}
+    manifest = args.results / 'manifest.json'
+    host_fold = manifest.exists() and json.loads(manifest.read_text()).get('host_fold', False)
     with PdfPages(args.results / 'stages.pdf') as pdf:
-        for case in sorted(args.results.glob('*/diagnostics.json'), key=lambda p: int(p.parent.name.split('_')[-1])):
-            report[case.parent.name] = draw(case.parent, pdf)
+        cases = args.results.glob('*/diagnostics.json')
+        for case in sorted(cases, key=lambda p: (int(p.parent.name.split('_')[-1]), p.parent.name)):
+            labels = LABELS.copy()
+            if host_fold and int(case.parent.name.split('_')[-1]) >= 448:
+                labels[8:10] = ['Host exchange', 'Host fold']
+            report[case.parent.name] = draw(case.parent, pdf, timelines, labels)
+            timelines[case.parent.name].update(labels=labels, samples=report[case.parent.name]['samples'])
+    template = Path(__file__).with_name('ep64_trace.html').read_text()
+    payload = json.dumps(dict(colors=COLORS, cases=timelines), allow_nan=False, ensure_ascii=False, separators=(',', ':'))
+    (args.results / 'timeline.json').write_text(payload)
+    (args.results / 'stages.html').write_text(template.replace('__EP64_DATA__', payload))
     (args.results / 'stages.json').write_text(json.dumps(report, indent=2))
 
 

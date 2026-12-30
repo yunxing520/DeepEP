@@ -29,7 +29,7 @@ void launch_mega_moe_jit(uint32_t block_dim, uint32_t ub_bytes, void* stream, co
 void launch_ep64_clock(void* stream, void* base, void* samples, uint32_t rank, uint32_t pass, uint64_t ffts);
 void launch_ep64_jit(void* stream, void* base, const std::array<void*, 10>& tensors,
                      uint32_t rank, uint32_t batch, uint32_t epoch, float clamp, uint64_t ffts, bool replica, bool trace,
-                     bool host_fold);
+                     bool detailed, bool host_fold);
 void drain_ep32_jit(uint32_t ub_bytes, void* stream, uint32_t peer);
 struct Ep32Geometry {
     uint32_t experts, topk, h, intermediate, shared;

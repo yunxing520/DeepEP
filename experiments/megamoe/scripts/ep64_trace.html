@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EP64 · P50 打点时间线</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0 auto; padding:24px 3vw; max-width:1500px; font:14px/1.6 system-ui,sans-serif; color:#193449; background:#f5f7f9; font-variant-numeric:tabular-nums }
+header,nav,.metrics,.key { display:flex; align-items:center; flex-wrap:wrap; gap:10px }
+header { justify-content:space-between }
+h1 { margin:0; font-size:24px }
+h2 { font-size:16px; margin:0 0 8px }
+p { color:#51687a }
+button { font:inherit; cursor:pointer; border:1px solid #ccd7df; border-radius:6px; padding:6px 12px; background:white; color:inherit }
+button[aria-pressed=true] { background:#133b59; color:white; border-color:#133b59 }
+section { padding:18px 2%; margin:16px 0; background:white; border:1px solid #dbe3e9; border-radius:10px }
+.metrics { gap:5vw; color:#506575 }
+strong { display:block; color:#102e44; font-size:22px; font-weight:600 }
+.key { margin:18px 0; gap:8px 19px; font-size:13px }
+.key i { display:inline-block; width:11px; height:11px; border-radius:2px; margin-right:6px }
+.row { display:grid; grid-template-columns:62px 1fr 74px; align-items:center; font:12px/1.4 ui-monospace,monospace }
+.row > :last-child { text-align:right }
+.track { height:13px; position:relative; background:repeating-linear-gradient(90deg,#e6ebee 0 1px,transparent 1px 10%) }
+.track i { position:absolute; height:100%; cursor:crosshair }
+.row:hover { background:#eef5fa }
+.track i:hover { outline:1px solid #0b1721; z-index:1 }
+#front .track { height:32px }
+#axis { position:sticky; top:0; padding:8px 0; background:white; color:#506575; z-index:2 }
+#axis div { display:flex; justify-content:space-between }
+.group { margin-top:10px; color:#567184; border-top:1px solid #dbe3e9; padding:4px 0 }
+#tip { position:fixed; background:#102e44; color:white; border-radius:5px; padding:7px 12px; white-space:pre-line; pointer-events:none; z-index:3 }
+@media(max-width:650px){.row {grid-template-columns:36px 1fr 53px;font-size:10px} strong {font-size:16px} .metrics{gap:12px} }
+#core[hidden] {display:none}
+#core {padding:12px 1.5%}
+#toolbar {position:sticky;top:0;background:white;z-index:3;padding:8px 0}
+#toolbar nav {gap:8px}
+select {padding:6px;border:1px solid #ccd7df;border-radius:5px;color:#193449;font:inherit}
+#position {flex:1;min-width:120px;accent-color:#126481}
+#readout {font:13px/1.8 ui-monospace,monospace;min-height:26px}
+#lanes {position:relative}
+#cursor {position:absolute;top:0;bottom:0;border-left:1px solid #142237;pointer-events:none;z-index:1}
+#core .row {grid-template-columns:58px 1fr 156px;font-size:11px}
+#core .track {height:15px;background-color:#f5f7f9}
+#core .row span:last-child {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#core .track i {box-shadow:inset -.4px 0 #fff8}
+#core .track i.wait {background-image:repeating-linear-gradient(125deg,transparent 0 3px,#ffffff55 3px 4px)}
+#core .track i.active {outline:1px solid #193449;z-index:1}
+#core .row.groupStart {margin-top:4px;border-top:1px solid #cbd7de}
+#scale {padding-top:4px}
+#scale div {display:flex;justify-content:space-between}
+#legend {margin:6px 0}
+#legend span {white-space:nowrap}
+@media(max-width:720px){#core .row {grid-template-columns:46px 1fr 90px;font-size:10px}}
+</style>
+<header><h1>EP64 · P50 打点时间线</h1><nav id="cases" aria-label="切换负载"></nav></header>
+<section><div id="stats" class="metrics"></div>
+<p id="note"></p>
+<h2>全局阶段耗时（µs）</h2><div id="front"></div><div id="key" class="key"></div>
+</section>
+<section id="core" hidden>
+<h2>逐核运行与等待</h2>
+<p>默认定位最后完成的 Rank。移动指针查看同一时刻的各核状态，点击锁定或解锁，拖动时间轴调整位置。斜纹表示显式等待或同步。运行区间按指令与同步打点划分，区间内仍可能有硬件流水停顿。灰底表示尚未启动或已完成。</p>
+<div id="toolbar">
+<nav>
+<select id="rank" aria-label="选择 Rank"></select>
+<select id="order" aria-label="排列方式"><option value="pair">按 AIC 与配对 AIV</option><option value="kind">按核类型</option><option value="cube">只看 AIC</option><option value="vec">只看 AIV</option></select>
+<select id="zoom" aria-label="缩放"><option value="1">全程</option><option value="2">2×</option><option value="5">5×</option><option value="10">10×</option><option value="40">40×</option><option value="100">100×</option></select>
+<input type="range" id="position" min="0" step="1" aria-label="当前时间">
+<button id="pin">锁定</button></nav>
+<div id="legend" class="key"></div>
+<div id="readout"></div>
+<div id="scale" class="row"><span>核 · µs</span><div></div><span>光标处状态</span></div>
+</div>
+<div id="lanes"></div></section>
+<section><h2>同一次调用的 64 卡时间线</h2>
+<p>横轴从设备放行起算，右列为各卡最后一个 AIV 的结束时间。悬停查看各段起止时间与耗时。</p>
+<div id="axis" class="row"><span>Rank</span><div id="ticks"></div><span>µs</span></div>
+<div id="ranks"></div></section><div hidden id="tip"></div>
+<script>
+const data = __EP64_DATA__;
+const el = id => document.getElementById(id);
+const us = value => value.toFixed(2);
+const palette = {
+    fc1:['FC1','#176f96'],fc2:['FC2','#52469e'],activation:['SwiGLU / H256','#16845b'],
+    transfer:['传输','#169ab0'],route:['路由','#526a88'],fold:['归并','#934f9b'],
+    pair:['配对等待','#df7625'],wait:['通信等待','#c53c57'],sync:['屏障同步','#d6aa50'],control:['控制','#a3b4c1']
+};
+const waiting = new Set(['pair','wait','sync']);
+const coreName = i => (i<28?'C':'V')+String(i<28?i:i-28).padStart(2,'0');
+let cores, limitNs, selection, left, width, locked, visible;
+function pin(value) {
+    locked = value;
+    el('pin').textContent = value?'解锁':'锁定';
+    el('pin').setAttribute('aria-pressed', value);
+}
+function selectTime(ns) {
+    selection = Math.max(0,Math.min(limitNs,Math.round(ns)));
+    el('position').value = selection;
+    const totals = [[0,0,0],[0,0,0]];
+    const rows = cores.ranks[Number(el('rank').value)];
+    const statuses = rows.map((items,i)=>{
+        const total = totals[i<28?0:1];
+        if (selection<items[0] || selection>=items.at(-1)) {
+            total[2]++;
+            return selection<items[0]?'未启动':'已完成';
+        }
+        for(let k=2;k<items.length;k+=2) {
+            if (selection<items[k]) {
+                const [label,kind] = cores.states[items[k-1]];
+                total[waiting.has(kind)?1:0]++;
+                return label;
+            }
+        }
+    });
+    const counts = totals.map(([run,wait,idle],i)=> (i?'AIV':'AIC')+' 运行 '+run+' · 等待 '+wait+' · 未启动或完成 '+idle);
+    el('readout').textContent = (selection/1000).toFixed(3)+' µs　'+counts.join('　　 ');
+    const tracks = el('lanes').querySelectorAll('.row');
+    tracks.forEach((track,i)=>{track.lastElementChild.textContent=statuses[visible[i]]});
+    const track = el('lanes').querySelector('.track');
+    el('cursor').style.left = track.offsetLeft + track.clientWidth*(selection-left)/width+'px';
+}
+function drawCores() {
+    if (!cores) return;
+    const order = el('order').value;
+    visible = Array.from({length:84},(_,i)=>i);
+    if(order==='pair') visible = visible.slice(0,28).flatMap(i=>[i,28+2*i,29+2*i]);
+    if(order==='cube') visible = visible.slice(0,28);
+    if(order==='vec') visible = visible.slice(28);
+    width = limitNs / Number(el('zoom').value);
+    left = Math.max(0, Math.min(selection-width/2,limitNs-width));
+    const ticks = Array.from({length:6},(_,i)=>'<span>'+us((left+width*i/5)/1000)+'</span>');
+    el('scale').querySelector('div').innerHTML = ticks.join('');
+    const rows = cores.ranks[Number(el('rank').value)];
+    const lines = visible.map(i=>{
+        const events = rows[i], blocks=[];
+        for(let k=2;k<events.length;k+=2){
+            const start = events[k-2], stop=events[k], [label,kind]=cores.states[events[k-1]];
+            const x=Math.max(start,left), x2=Math.min(stop,left+width);
+            if(x2<=x) continue;
+            const info=coreName(i)+' · '+label+'&#10;'+(start/1000).toFixed(3)+' – '+(stop/1000).toFixed(3)+' µs · '+((stop-start)/1000).toFixed(3)+' µs';
+            blocks.push('<i class="'+(waiting.has(kind)?'wait':'')+'" data-detail="'+info+'" style="left:'+100*(x-left)/width+'%;width:'+100*(x2-x)/width+'%;background-color:'+palette[kind][1]+'"></i>');
+        }
+        const group = order==='pair'? i<28 : i===28;
+        return '<div class="row '+(group?'groupStart':'')+'"><span>'+'AI'+coreName(i)+'</span><div class="track">'+blocks.join('')+'</div><span></span></div>';
+    });
+    el('lanes').innerHTML=lines.join('')+'<div id="cursor"></div>';
+    selectTime(selection);
+}
+function loadCores(item) {
+    cores = item.cores;
+    el('core').hidden = !cores;
+    if (!cores) return;
+    limitNs = Math.ceil(item.measured*1000);
+    el('position').max = limitNs;
+    el('rank').innerHTML = item.ranks.map((r,i)=>'<option value="'+i+'">Rank '+i+' · '+us(r.at(-1))+' µs</option>').join('');
+    el('rank').value = item.ranks.findIndex(r=>r.at(-1)===item.frontier.at(-1));
+    el('legend').innerHTML = Object.values(palette).map(([name,color])=>'<span><i style="background:'+color+'"></i>'+name+'</span>').join('');
+    el('zoom').value='1';
+    selection = Math.round((item.frontier[6]+item.frontier[7])*500);
+    pin(false);
+    drawCores();
+}
+for(const id of ['rank','order','zoom']) el(id).onchange = drawCores;
+el('position').oninput = event=>{
+    selection = Number(event.target.value);
+    if (selection<left || selection>left+width) drawCores();
+    else selectTime(selection);
+};
+el('pin').onclick=()=>pin(!locked);
+function inspect(event) {
+    const track = event.target.closest('.track');
+    if (!track) return;
+    const rect = track.getBoundingClientRect();
+    selectTime(left+width*(event.clientX-rect.left)/rect.width);
+}
+el('lanes').onpointermove=event=>{ if(!locked) inspect(event) };
+el('lanes').onclick=event=>{inspect(event);pin(!locked)};
+window.addEventListener('resize',()=>{if(cores) selectTime(selection)});
+function show(name) {
+    loadCores(data.cases[name]);
+    const {labels, frontier, ranks, p50, sample, measured, samples} = data.cases[name];
+    for (const button of el('cases').children) button.setAttribute('aria-pressed', button.value === name);
+    const end = frontier.at(-1);
+    const limit = Math.ceil(end/50)*50;
+    const stats = [['全卡耗时 P50',us(p50)+' µs'],['选中调用',us(measured)+' µs'],
+                   ['样本偏差',us(Math.abs(measured-p50))+' µs'],['最晚完成卡','Rank '+ranks.findIndex(r=>r.at(-1)===end)]];
+    el('stats').innerHTML = stats.map(([label,value])=>`<div>${label}<strong>${value}</strong></div>`).join('');
+    el('note').textContent = `每次取 64 卡最大耗时，在 ${samples} 个有效样本中选取最接近 P50 的第 ${sample+1} 次调用。阶段时长取相邻打点的全卡最晚时刻之差。设备计时还包含任务切换开销。`;
+    el('ticks').innerHTML = Array.from({length:6},(_,i)=>`<span>${i*limit/5}</span>`).join('');
+    function bar(values, label) {
+        const blocks = labels.map((stage,i)=>{
+            const start = values[i], stop = values[i+1];
+            const detail = `${label} · ${stage}\n${us(start)} – ${us(stop)} µs · 耗时 ${us(stop-start)} µs`;
+            return `<i data-detail="${detail}" style="background:${data.colors[i]};left:${100*start/limit}%;width:${100*(stop-start)/limit}%"></i>`;
+        });
+        return `<div class="row"><span>${label}</span><div class="track">${blocks.join('')}</div><span>${us(values.at(-1))}</span></div>`;
+    }
+    el('front').innerHTML = bar(frontier,'全局');
+    el('key').innerHTML = labels.map((label,i)=>`<span><i style="background:${data.colors[i]}"></i>${label}　<b>${us(frontier[i+1]-frontier[i])}</b></span>`).join('');
+    el('ranks').innerHTML = ranks.map((row,i)=> (i%16===0?`<div class="group">主机 ${i/16+1}</div>`:'') + bar(row, i)).join('');
+}
+for (const name of Object.keys(data.cases)) {
+    const [route, bs] = name.split('_');
+    const button = document.createElement('button');
+    button.value = name;
+    button.textContent = `BS${bs} · ${route==='balanced'?'均衡':'P99 非均衡'}`;
+    button.onclick = () => show(name);
+    el('cases').append(button);
+}
+document.addEventListener('pointermove', event=>{
+    const detail = event.target.dataset.detail;
+    const tip = el('tip');
+    tip.hidden = !detail;
+    if (detail) {
+        tip.textContent = detail;
+        tip.style.left = Math.max(0, Math.min(innerWidth-tip.offsetWidth-6,event.clientX+12))+'px';
+        tip.style.top = Math.min(innerHeight-tip.offsetHeight-6,event.clientY+14)+'px';
+    }
+});
+show(Object.keys(data.cases)[0]);
+</script></html>

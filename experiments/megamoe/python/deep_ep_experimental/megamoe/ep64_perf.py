@@ -38,7 +38,7 @@ class ReplayTimer:
         self.samples = torch.zeros((WORLD, 64, 2), dtype=torch.int64, device=self.device)
         self.trace = None
         if trace:
-            self.trace = torch.zeros((calls, 16 + 84 * 24 * 2), dtype=torch.int32, device=self.device)
+            self.trace = torch.zeros((calls, 16 + 84 * 128 * 2), dtype=torch.int32, device=self.device)
         self.pass_id = 0
         t0 = self.now()
         wall = time.monotonic_ns()
@@ -93,6 +93,9 @@ class ReplayTimer:
         anchors = self.group.all_gather(self.now(), 'clock anchor')
         targets = np.array(compute_schedule(anchors[0], 200_000, interval_us, self.calls, self.rate))
         self.targets.copy_(torch.from_numpy(targets - self.offset))
+        if self.trace is not None:
+            # Different routes can use different numbers of compute tiles.
+            self.trace.zero_()
         graph.replay()
         self.stream.synchronize()
         entered, released = self.releases.cpu().numpy().T + self.offset
@@ -118,7 +121,7 @@ class ReplayTimer:
             if self.trace is not None:
                 path = directory / 'trace' / f'rank_{self.group.rank()}'
                 path.mkdir(exist_ok=True, parents=True)
-                stamps = self.trace[3:, 16:].contiguous().view(torch.int64).reshape(-1, 84, 24)
+                stamps = self.trace[3:, 16:].contiguous().view(torch.int64).reshape(-1, 84, 128)
                 np.savez_compressed(path / f'{len(rounds)}.npz', cycles=stamps.cpu().numpy(),
                                     release=self.releases[3:, 1].cpu().numpy(), rate=self.rate)
             rounds.append(report)

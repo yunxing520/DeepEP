@@ -8,6 +8,12 @@ using namespace AscendC;
 
 // Trace rows follow the 16 int32 count entries in a separate diagnostic launch.
 // No global stores, clock reads or extra barriers in the timing binary.
+#ifdef DEEPEP_EP64_CORE_TRACE
+constexpr uint32_t TraceWords = 128;
+#else
+constexpr uint32_t TraceWords = 24;
+#endif
+
 struct StageTrace {
     __gm__ uint64_t* row;
 
@@ -15,6 +21,13 @@ struct StageTrace {
     {
 #ifdef DEEPEP_EP64_TRACE
         WriteGmBypassDCache(row + index, static_cast<uint64_t>(GetSystemCycle()));
+#endif
+    }
+
+    __aicore__ inline void event(uint32_t index) const
+    {
+#ifdef DEEPEP_EP64_CORE_TRACE
+        mark(index);
 #endif
     }
 
@@ -124,6 +137,7 @@ struct Gateway {
         RocePutBytes(base + packet.dst, base + packet.src, packet.bytes, peer, scratch, stripe + 1);
         RocePublishCommit(base + packet.commit, base + Sequence, peer, scratch, stripe + 1);
         if constexpr (!Replica) RoceFinishOutstanding(peer, scratch, stripe + 1);
+        trace.event(Return ? 33 : 25);
         RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
                        epoch, peer, scratch, stripe + 1);
     }
@@ -145,12 +159,15 @@ struct Gateway {
     {
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
+        trace.event(26);
         if (worker < Lanes && worker != lane()) {
             const auto route = localRoute(rank, worker);
             signal(route, LocalFlags + lane() * Line);
+            trace.event(27);
             RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + LocalFlags + worker * Line),
                            epoch, route.peer);
         }
+        trace.event(28);
         SyncAll<true>();
     }
 
@@ -162,11 +179,13 @@ struct Gateway {
             const auto route = localRoute(rank, source);
             if (route.peer != rank) signal(route, route.commit);
         }
+        trace.event(31);
         for (uint32_t source = worker; source < World; source += Vectors) {
             const auto route = localRoute(rank, source);
             if (route.peer != rank)
                 RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + route.wait), epoch, route.peer);
         }
+        trace.event(32);
         SyncAll<true>();
     }
 
@@ -240,6 +259,7 @@ struct Gateway {
         }
         if (Replica && !HostFold && worker < activeStripes(batch)) publishRoutes(ids, meta);
         PipeBarrier<PIPE_ALL>();
+        trace.event(24);
         SyncAll<true>();
         trace.mark(1);
         exchange<false>();
