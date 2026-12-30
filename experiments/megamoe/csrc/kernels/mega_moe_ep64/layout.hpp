@@ -9,7 +9,7 @@ constexpr uint32_t RemoteHosts = Hosts - 1;
 constexpr uint32_t FirstStripes = 2;
 constexpr uint32_t LaunchStripes = 2;
 constexpr uint32_t TailStripes = (Stripes - FirstStripes) / 2;
-constexpr uint32_t DownPhases = 3;
+constexpr uint32_t DownPhases = 2;
 constexpr uint32_t MaxFoldParts = 2 * ((Cubes + 2 * RemoteHosts - 1) / (2 * RemoteHosts));
 static_assert(FirstStripes == 2 || FirstStripes == 4);
 static_assert(LaunchStripes == 2 || LaunchStripes == 4 || LaunchStripes == Stripes);

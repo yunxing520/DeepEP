@@ -726,12 +726,12 @@ struct Router : Gateway {
     __aicore__ inline void announceDown(uint32_t phase) const
     {
         if (worker / 2 >= Lanes) return;
-        const Wave wave{base, epoch, phase ? 1U : 0U};
+        const Wave wave{base, epoch, phase};
         for (uint32_t i = 0; i < Cubes; ++i) wave.wait(CubeReady, phase * Cubes + i);
         announce(DownReady, phase, phase);
     }
 
-    __aicore__ inline void foldSource(uint32_t group) const
+    __aicore__ inline void foldSource(uint32_t group, uint32_t& ready) const
     {
         const auto task = foldTask(worker, group);
         const auto stripe = task.slice.stripe;
@@ -741,7 +741,7 @@ struct Router : Gateway {
         const uint32_t source = sourceHost(host(), task.slice.peer);
         const auto slot = task.slice.slot();
         const Wave wave{base, epoch, group / 2};
-        const uint32_t phase = downPhase(group);
+        const uint32_t phase = wave.index;
         const uint32_t detail = 1 + 3 * group;
         wave.wait(PlanReady, slot);
         auto cuts = ub<uint32_t>(12544, CutEntries);
@@ -765,7 +765,6 @@ struct Router : Gateway {
         static_assert(rowOffset + 2 * chunkRows * H * sizeof(bfloat16_t) <= 248 * 1024);
         auto sum = ub<float>(16384, H + 64);
         auto* acc = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
-        uint32_t ready = 0;
         for (uint32_t first = begin; first < end; first += 16) {
             const uint32_t stop = first + 16 < end ? first + 16 : end;
             const uint32_t entries = (stop - first) * TopK;
@@ -1103,7 +1102,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             trace.mark(10);
             groupedGemm<I, H>(base + WaveHidden + row * I / 2, base + WaveScale + row * I / ScaleGroup,
                               w2, meta2, base + WaveDown + row * H * 2, batch, nullptr, trace, wave);
-            wave.publishDown(downPhase(index * 2 + 1));
+            wave.publishDown(index);
             trace.mark(19);
             if (!index) trace = trace.nextWave();
         }
@@ -1115,6 +1114,9 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
         trace.counter(98, ReturnRows);
         trace.counter(99, batch);
 #endif
+        // A DownReady line remains valid for the entire wave. Reuse each
+        // worker's observed lanes across both groups of the same wave.
+        uint32_t firstReady = 0, secondReady = 0;
         if (router.worker % 2 == 0) {
             asc_sync_intra_arrive(PIPE_MTE3, LaunchCredit);
             router.gatherSource(0);
@@ -1128,7 +1130,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.trace = trace.nextWave();
             router.activate(clamp, nullptr, {base, epoch, 1});
             router.trace.mark(19);
-            router.announceDown(downPhase(2));
+            router.announceDown(1);
         } else {
             router.gatherSource(1);
             router.sendInput(true);
@@ -1136,22 +1138,18 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.gatherSource(2);
             router.planSource(2);
             trace.mark(19);
-            router.announceDown(downPhase(1));
+            router.announceDown(0);
             router.trace = trace.nextWave();
             router.trace.mark(19);
-            router.foldSource(1);
+            router.foldSource(1, firstReady);
         }
         router.trace.mark(20);
         // Let G2 drain during G3, then cover the last PUTs with local work.
-        router.foldSource(2);
+        router.foldSource(2, secondReady);
         router.trace.event(24);
-        if (router.worker % 2 == 0) {
-            router.announceDown(downPhase(3));
-            router.trace.event(26);
-        }
-        router.foldSource(3);
+        router.foldSource(3, secondReady);
         router.trace.event(25);
-        router.foldSource(0);
+        router.foldSource(0, firstReady);
         router.trace.mark(16);
         router.finishSources(output, counts);
 #endif

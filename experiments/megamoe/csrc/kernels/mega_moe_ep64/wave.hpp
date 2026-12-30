@@ -117,9 +117,9 @@ struct WaveCursor {
                 partner = wave.span(group ^ 1U, expert);
                 const auto earlier = part ? partner : current;
                 const auto later = part ? current : partner;
-                // Keep compact short pairs in the first phase. Their inner
-                // boundary may be unaligned. Long W2 spans can run separately.
-                join = contiguous(earlier, later) && (!wave.index || earlier.count <= ShortRows);
+                // Both sources can share a weight load when their spans fit
+                // one tile. The fold producers still publish small packets.
+                join = contiguous(earlier, later);
                 if (join) rows = part ? 0 : partner.row + partner.count - current.row;
             }
             const auto parts = (rows + TileRows - 1) / TileRows;
@@ -142,13 +142,6 @@ struct WaveCursor {
             if (++expert == Experts) {
                 expert = 0;
                 ++part;
-#ifdef __DAV_C310_CUBE__
-                // Each core walks the same monotonic list, including cores
-                // with no jobs here. All FIX stores for part 0 precede this
-                // fence, even when the next hidden tile is still pending.
-                if constexpr (!First)
-                    if (wave.index && part == 1) wave.publishDown(downPhase(2));
-#endif
             }
         }
         return false;
