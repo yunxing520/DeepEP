@@ -532,8 +532,9 @@ struct Router : Gateway {
         const uint32_t event = 3 + group * 4;
         const uint32_t detail = 100 + group * 5;
         if (group && id < segment.count) {
-            // Each incoming QP has one observer. Publish its stripe to
-            // local readers immediately, independent of the other peers.
+            // Observe every incoming commit locally before the stripe
+            // planner uses it. Peer readers sample the same ordered GM
+            // record directly, independent of this AIV's current phase.
             const auto slice = remoteSlice(segment.first + id);
             const auto source = sourceHost(host(), slice.peer);
             const auto input = transfer(false, host(), source, slice.stripe, batch, 0);
@@ -541,7 +542,6 @@ struct Router : Gateway {
                            source * Lanes + lane());
             trace.event(120 + group);
             trace.event(detail);
-            wave.publish(InputStripeReady, slice.owner());
         }
         trace.event(event);
         constexpr uint32_t entries = 4096;
@@ -580,7 +580,7 @@ struct Router : Gateway {
             maps[segments] = reinterpret_cast<uint64_t>(ptr + WaveMap +
                 (source * Lanes + lane()) * MetadataStride + (token + t) * TopK * 4);
             addresses[segments] = reinterpret_cast<uint64_t>(input + t * TopK * 4);
-            const uint32_t marker = group ? InputStripeReady + slice.owner() * Line
+            const uint32_t marker = group ? transfer(false, host(), source, slice.stripe, batch, 0).wait
                                           : PackReady + (MetadataPackers + slice.stripe) * Line;
             markers[segments] = reinterpret_cast<uint64_t>(ptr + marker);
             start += rows;
