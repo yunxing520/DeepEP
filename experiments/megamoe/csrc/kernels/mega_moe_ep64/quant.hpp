@@ -238,10 +238,17 @@ __simd_vf__ inline void encode(__ubuf__ float* sum, __ubuf__ int8_t* packet)
     auto trailerMask = UpdateMask<float>(trailer);
     StoreAlign(reinterpret_cast<__ubuf__ float*>(packet + H), scale, trailerMask);
     Maxs(divisor, scale, 1.e-30f, mask);
+    if constexpr (HostFold) {
+        // One reciprocal per host contribution, reused by all 64 vectors.
+        RegTensor<float> one;
+        Duplicate(one, 1.f);
+        Div(scale, one, divisor, mask);
+    }
     for (uint16_t i = 0; i < H / 64; ++i) {
         RegTensor<int32_t> q;
         LoadAlign(value, sum + i * 64);
-        Div(value, value, divisor, mask);
+        if constexpr (HostFold) Mul(value, value, scale, mask);
+        else Div(value, value, divisor, mask);
         Maxs(value, value, -127.f, mask);
         Mins(value, value, 127.f, mask);
         Cast<int32_t, float, RoundInt>(q, value, mask);
