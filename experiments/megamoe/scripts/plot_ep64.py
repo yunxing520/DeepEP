@@ -112,9 +112,13 @@ def core_events(row, cube, host_fold, states):
                 prefix = f'G{group} '
                 event = 3 + 4 * group
                 until(event, '等待分片与本机通知', 'wait')
+                if group == 1 and row[20]:
+                    until(20, '提交对端 G3 输入', 'transfer')
                 until(event + 1, '扫描路由', 'route')
                 until(event + 2, '直方图与行布局', 'route')
                 until(event + 3, 'MXFP4 GET 与行号发布', 'transfer')
+                if group == 0 and row[20]:
+                    until(20, '提交对端 G2 输入', 'transfer')
             for index in range(2):
                 prefix = f'W{index + 1} '
                 if activation:

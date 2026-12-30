@@ -456,16 +456,11 @@ struct Router : Gateway {
         return owner;
     }
 
-    __aicore__ inline void sendInputs() const
+    __aicore__ inline void sendInput(uint32_t group) const
     {
         if (worker / 2 >= Stripes) return;
-        if (worker % 2) {
-            // The previous host consumes our data as its G1.
-            queue(3).exchange<false>();
-            queue(1).exchange<false>();
-        } else {
-            queue(2).exchange<false>();
-        }
+        queue(group).exchange<false>();
+        if (group != 3) trace.event(20);
     }
 
     __aicore__ inline void announce(uint32_t region, uint32_t slot, uint32_t qp) const
@@ -495,6 +490,9 @@ struct Router : Gateway {
             announce(InputReady, group, group);
         }
         trace.event(event);
+        // G1 is the only remote input needed for wave 0. Submit the
+        // opposite direction (the peer's G3) before reusing UB for GET.
+        if (group == 1) sendInput(1);
         constexpr uint32_t entries = 2560;
         static_assert(((Lanes * MaxBatch + Cubes - 1) / Cubes) * TopK <= entries);
         auto ids = ub<uint32_t>(0, entries);
@@ -1024,11 +1022,14 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             if (!index) trace = trace.nextWave();
         }
 #elif defined(__DAV_C310_VEC__)
-        router.sendInputs();
+        // The previous host consumes our input first. Give its QPs a head
+        // start while the even AIVs are gathering the local source.
+        if (router.worker % 2) router.sendInput(3);
         trace.mark(2);
         if (router.worker % 2 == 0) {
             asc_sync_intra_arrive(PIPE_MTE3, LaunchCredit);
             router.gatherSource(0);
+            router.sendInput(2);
             router.planSource(0);
             router.activate(clamp, nullptr, {base, epoch, 0});
             trace.mark(19);
