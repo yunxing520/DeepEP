@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>EP64 · P50 打点时间线</title>
+<title>EP64 · 逐核打点时间线</title>
 <style>
 * { box-sizing:border-box }
 body { margin:0 auto; padding:24px 3vw; max-width:1500px; font:14px/1.6 system-ui,sans-serif; color:#193449; background:#f5f7f9; font-variant-numeric:tabular-nums }
@@ -52,9 +52,9 @@ select {padding:6px;border:1px solid #ccd7df;border-radius:5px;color:#193449;fon
 #legend span {white-space:nowrap}
 @media(max-width:720px){#core .row {grid-template-columns:46px 1fr 90px;font-size:10px}}
 </style>
-<header><h1>EP64 · P50 打点时间线</h1><nav id="cases" aria-label="切换负载"></nav></header>
+<header><h1>EP64 · 逐核打点时间线</h1><nav id="cases" aria-label="切换负载"></nav></header>
 <section><div id="stats" class="metrics"></div>
-<p id="note"></p>
+<p id="note"></p><div id="progress"></div>
 <h2>全局阶段耗时（µs）</h2><div id="front"></div><div id="key" class="key"></div>
 </section>
 <section id="core" hidden>
@@ -182,14 +182,30 @@ function show(name) {
     for (const button of el('cases').children) button.setAttribute('aria-pressed', button.value === name);
     const end = frontier.at(-1);
     const limit = Math.ceil(end/50)*50;
+    const choice = data.cases[name].selection || 'P50';
     const stats = [['全卡耗时 P50',us(p50)+' µs'],['选中调用',us(measured)+' µs'],
-                   ['样本偏差',us(Math.abs(measured-p50))+' µs'],['最晚完成卡','Rank '+ranks.findIndex(r=>r.at(-1)===end)]];
+                   ['样本类型',choice],['最晚完成卡','Rank '+ranks.findIndex(r=>r.at(-1)===end)]];
     if (cores?.roce_return_rows) {
         const sum = cores.roce_return_rows.reduce((a,b)=>a+b,0);
         stats.push(['每卡平均跨机回传',us(sum/64)+' 行']);
     }
     el('stats').innerHTML = stats.map(([label,value])=>`<div>${label}<strong>${value}</strong></div>`).join('');
-    el('note').textContent = `每次取 64 卡最大耗时，在 ${samples} 个有效样本中选取最接近 P50 的第 ${sample+1} 次调用。阶段时长取相邻打点的全卡最晚时刻之差。设备计时还包含任务切换开销。`;
+    el('note').textContent = `每次取 64 卡最大耗时，在 ${samples} 个有效样本中选取标记为 ${choice} 的第 ${sample+1} 次调用。阶段时长取相邻打点的全卡最晚时刻之差。设备计时还包含任务切换开销。`;
+    const progress = cores?.progress;
+    el('progress').replaceChildren();
+    if (progress) {
+        const milestones = [375, 425, 450, 475, 500];
+        const percentages = cells => milestones.map(t => (100 * cells[t]).toFixed(1) + '%').join(' / ');
+        const title = document.createElement('h2');
+        title.textContent = '回传进度 · ' + milestones.join(' / ') + ' µs';
+        el('progress').append(title);
+        for (const [key, label] of [['global', '全局'], ['busiest', '最忙主机 ' + progress.busiest]]) {
+            const summary = document.createElement('p');
+            summary.textContent = label + '　提交 ' + percentages(progress[key].put_ns)
+                + '　接收端已观察 ' + percentages(progress[key].receive_ns);
+            el('progress').append(summary);
+        }
+    }
     el('ticks').innerHTML = Array.from({length:6},(_,i)=>`<span>${i*limit/5}</span>`).join('');
     function bar(values, label) {
         const blocks = labels.map((stage,i)=>{
@@ -204,11 +220,12 @@ function show(name) {
     el('ranks').innerHTML = ranks.map((row,i)=> (i%16===0?`<div class="group">主机 ${i/16+1}</div>`:'') + bar(row, i)).join('');
 }
 for (const name of Object.keys(data.cases)) {
-    const [route, bs] = name.split('_');
+    const [route, bs, choice] = name.split('_');
     const button = document.createElement('button');
     button.value = name;
     button.textContent = `BS${bs} · ${route==='balanced'?'均衡':'P99 非均衡'}`;
     button.onclick = () => show(name);
+    if (data.cases[name].cores?.progress) button.textContent += ' · ' + (choice || 'P50');
     el('cases').append(button);
 }
 document.addEventListener('pointermove', event=>{

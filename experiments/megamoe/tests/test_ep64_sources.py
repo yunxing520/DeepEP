@@ -38,8 +38,18 @@ void WriteGmBypassDCache(uint32_t* p, uint32_t v) { *p = v; }
 using namespace MegaMoeImpl::EP64;
 alignas(512) static uint8_t memory[ReplicaWorkspaceBytes];
 
-int main() {
+int main(int argc, char**) {
     static_assert(WaveEnd < ReplicaWorkspaceBytes);
+    if (argc > 1) {
+        for (uint32_t group = 0; group < Hosts; ++group) {
+            const auto segment = segmentFor(group);
+            for (uint32_t i = 0; i < segment.count; ++i) {
+                const auto part = group ? remoteSlice(segment.first + i) : Slice{0, i};
+                std::cout << group << ' ' << part.peer << ' ' << part.stripe << '\n';
+            }
+        }
+        return 0;
+    }
     uint32_t epoch = 0, batch;
     while (std::cin >> batch) {
         ++epoch;
@@ -128,20 +138,29 @@ int main() {
                 std::cin >> n;
                 cost[i+1] = cost[i]+foldCost(n);
             }
-            for (uint32_t group = 0; group < Hosts; ++group) {
-                const auto workers = stripeWorkers(stripe, group);
-                assert(workers <= MaxFoldParts);
-                std::array<bool, MaxFoldParts> assigned{};
-                for (uint32_t worker = 0; worker < Vectors; ++worker) {
-                    if (worker / 2 % Stripes != stripe || (group == 1 && worker % 2 == 0)) continue;
-                    const auto part = foldPart(worker, group);
-                    assert(part < workers && !assigned[part]);
-                    if (part == 0) assert(worker == 2 * stripe + group % 2);
-                    assigned[part] = true;
+            const auto request = transfer(false, 0, 3, stripe, batch, 0);
+            assert(request.src == Inputs + first * TokenBytes && request.bytes == length * TokenBytes);
+            assert(request.commit == transfer(false, 3, 0, stripe, batch, 0).wait);
+            for (uint32_t peer = 0; peer < Hosts; ++peer) {
+                const Slice slice{peer, stripe};
+                uint32_t workers = 0, mask = 0, planners = 0;
+                for (uint32_t group = 0; group < Hosts; ++group) {
+                    for (uint32_t worker = 0; worker < Vectors; ++worker) {
+                        const auto task = foldTask(worker, group);
+                        if (task.slice.slot() != slice.slot()) continue;
+                        const auto owner = peer ? slice.owner() : stripe;
+                        if (worker / 2 == owner && worker % 2 == (group == 1 || group == 2)) ++planners;
+                        if (group == 1 && worker % 2 == 0) continue;
+                        assert(task.workers <= MaxFoldParts && task.part < task.workers);
+                        assert(!(mask & (1U << task.part)));
+                        if (task.part == 0) assert(worker == 2 * owner + (peer != 0));
+                        mask |= 1U << task.part;
+                        workers = task.workers;
+                    }
                 }
+                assert(planners == 1 && workers > 0 && mask == (1U << workers) - 1);
                 uint32_t start = 0;
                 for (uint32_t i = 0; i < workers; ++i) {
-                    assert(assigned[i]);
                     auto end = splitStripe(cost, length, workers, i + 1);
                     assert(end >= start && end <= length);
                     assert(cost[end]-cost[start] <= (cost[length]+workers-1)/workers+TopK+2);
@@ -162,20 +181,28 @@ int main() {
 @pytest.mark.parametrize("routing", ["balanced", "p99"])
 def test_source_schedule(planner, bs, routing):
     ids, _ = make_routes(bs, routing, 20261201)
+    plan = subprocess.check_output([planner, "--segments"], text=True)
+    slices = np.fromstring(plan, sep=" ", dtype=int).reshape(-1, 3)
+    np.testing.assert_array_equal(np.sort(slices[:, 1] * 8 + slices[:, 2]), np.arange(32))
+    # Reconstruct the gateway's (source rank, token, TopK position) mapping
+    # in gather order, independently of the FC1/FC2 tiler.
+    tokens = np.arange(bs).reshape(8, -1)
+    sources = np.arange(64).reshape(4, 16)
+    counts = np.empty((64, 4, 11), dtype=int)
+    for host in range(4):
+        for group in range(4):
+            selected = slices[slices[:, 0] == group]
+            src = sources[(selected[:, 1] + host) % 4].T
+            rows = ids[src[:, :, None], tokens[selected[:, 2]]]
+            histogram = np.bincount(rows.ravel(), minlength=704).reshape(64, 11)
+            counts[sources[host], group] = histogram[sources[host]]
+    expected_counts = np.bincount(ids.ravel(), minlength=704).reshape(64, 11)
+    np.testing.assert_array_equal(counts.sum(axis=1), expected_counts)
     records, expected = [], []
     for rank in range(64):
         host, lane = divmod(rank, 16)
-        groups = []
-        for g in range(4):
-            source = (host + g) % 4
-            rows = ids[source * 16:(source + 1) * 16]
-            hist = np.bincount(rows.ravel(), minlength=704).reshape(64, 11)
-            groups.append(hist[rank])
-            # This gateway handles the same-numbered source lane for every host.
-            hits = (ids[source * 16 + lane] // 176 == host).sum(axis=1)
-            if g == 1:
-                stripe_hits = hits
-        groups = np.stack(groups)
+        groups = counts[rank]
+        stripe_hits = (ids[((host + 1) % 4) * 16 + lane] // 176 == host).sum(axis=1)
         records.append(np.r_[bs, groups.ravel(), stripe_hits])
         expected.extend(groups.reshape(2, -1).sum(axis=1))
     result = subprocess.run([planner], input="\n".join(" ".join(map(str, r)) for r in records),
@@ -185,8 +212,7 @@ def test_source_schedule(planner, bs, routing):
     assert actual[:, 0].sum() == bs * 64 * 8
     if routing == "p99":
         assert actual[:, 2].sum() < actual[:, 1].sum()
-    elif bs == 448:
-        assert np.all(actual[:, 2:] == [132, 176])
+    assert (actual[:, 2] <= actual[:, 1]).all()
 
 
 def test_empty_and_extreme_spans(planner):

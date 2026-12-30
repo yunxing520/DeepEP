@@ -5,7 +5,14 @@
 namespace MegaMoeImpl::EP64 {
 constexpr uint32_t Hosts = 4, Lanes = 16, World = Hosts * Lanes;
 constexpr uint32_t Cubes = 28, Vectors = Cubes * 2, Stripes = 8;
-constexpr uint32_t MaxFoldParts = 2 * ((Cubes + Stripes - 1) / Stripes);
+constexpr uint32_t RemoteHosts = Hosts - 1;
+constexpr uint32_t FirstStripes = 2;
+constexpr uint32_t LaunchStripes = 2;
+constexpr uint32_t TailStripes = (Stripes - FirstStripes) / 2;
+constexpr uint32_t MaxFoldParts = 2 * ((Cubes + 2 * RemoteHosts - 1) / (2 * RemoteHosts));
+static_assert(FirstStripes == 2 || FirstStripes == 4);
+static_assert(LaunchStripes == 2 || LaunchStripes == 4 || LaunchStripes == Stripes);
+static_assert(RemoteHosts * Stripes <= Cubes);
 static_assert(MaxFoldParts + 1 < 16);  // One 64-byte cut table includes the packet count.
 constexpr uint32_t H = 4096, I = 1536, TopK = 8;
 #ifdef DEEPEP_EP64_REPLICA
@@ -203,19 +210,18 @@ constexpr LocalRoute localRoute(uint32_t rank, uint32_t source)
             ReturnFlags + (qp * Lanes + rank % Lanes) * Line, ReturnFlags + source * Line};
 }
 
-// Four stripes have four pairs and four have three. Match their token
-// windows to pair counts, with 8-token boundaries for DMA.
+// Each QP owns a self-contained input slice with matching output slots.
 #ifdef __NPU_DEVICE__
 __aicore__
 #endif
 constexpr uint32_t stripeBegin(uint32_t batch, uint32_t stripe)
 {
-    const uint32_t extra = Cubes % Stripes;
-    const uint32_t preceding = stripe * (Cubes / Stripes) + (stripe < extra ? stripe : extra);
-    return ((batch / 8 * preceding + Cubes / 2) / Cubes) * 8;
+    return stripe * (batch / Stripes);
 }
 
-constexpr uint32_t MaxStripeTokens = ((MaxBatch / 8 * ((Cubes + Stripes - 1) / Stripes) + Cubes - 1) / Cubes) * 8;
+constexpr uint32_t MaxStripeTokens = MaxBatch / Stripes;
+static_assert((448 / Stripes * TokenBytes) % Line == 0);
+static_assert((MaxStripeTokens * TokenBytes) % Line == 0);
 
 struct Transfer {
     uint32_t src, dst, bytes, commit, wait;

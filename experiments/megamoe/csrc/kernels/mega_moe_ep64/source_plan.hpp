@@ -91,18 +91,48 @@ EP64_INLINE constexpr uint32_t tileStart(uint32_t rows, uint32_t parts, uint32_t
     return index == parts ? rows : ((rows + 15) / 16 * index / parts) * 16;
 }
 
-EP64_INLINE constexpr uint32_t stripeWorkers(uint32_t stripe, uint32_t group)
+// Segment 0 covers local input. The remote segments cover the same
+// token range on all three peers, ordered by stripe, then by peer.
+struct Segment {
+    uint32_t first, count;
+};
+
+EP64_INLINE constexpr Segment segmentFor(uint32_t group)
 {
-    const uint32_t pairs = (Cubes + Stripes - 1 - stripe) / Stripes;
-    return group == 1 ? pairs : 2 * pairs;
+    if (group == 0) return {0, Stripes};
+    if (group == 1) return {0, FirstStripes * RemoteHosts};
+    return {(FirstStripes + (group - 2) * TailStripes) * RemoteHosts, TailStripes * RemoteHosts};
 }
 
-// G1 runs on AIV1 while AIV0 finishes W2 activation. Both AIVs then
-// contribute, with the original (peer, stripe) QP owner always in part 0.
-EP64_INLINE constexpr uint32_t foldPart(uint32_t worker, uint32_t group)
+struct Slice {
+    uint32_t peer, stripe;
+
+    EP64_INLINE constexpr uint32_t slot() const { return peer * Stripes + stripe; }
+    EP64_INLINE constexpr uint32_t owner() const { return stripe * RemoteHosts + peer - 1; }
+};
+
+EP64_INLINE constexpr Slice remoteSlice(uint32_t owner)
 {
-    const uint32_t pair = worker / 2 / Stripes;
-    return group == 1 ? pair : 2 * pair + ((worker ^ group) & 1);
+    return {1 + owner % RemoteHosts, owner / RemoteHosts};
+}
+
+struct FoldTask {
+    Slice slice;
+    uint32_t part, workers;
+};
+
+// Rotate pair assignments so the first producer is also the input QP
+// owner. While AIV0 runs the next gather and activation, AIV1 folds D0.
+EP64_INLINE constexpr FoldTask foldTask(uint32_t worker, uint32_t group)
+{
+    const auto segment = segmentFor(group);
+    const auto relative = (worker / 2 + Cubes - segment.first) % Cubes;
+    const auto pos = relative % segment.count;
+    const auto pairs = (Cubes - 1 - pos) / segment.count + 1;
+    const auto part = relative / segment.count;
+    const auto slice = group ? remoteSlice(segment.first + pos) : Slice{0, pos};
+    if (group == 1) return {slice, part, pairs};
+    return {slice, part * 2 + ((worker & 1) ^ (group != 0)), pairs * 2};
 }
 
 // A token is indivisible. Include the INT8 encode cost as well as the

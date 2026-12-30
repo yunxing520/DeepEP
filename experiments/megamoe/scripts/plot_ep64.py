@@ -58,7 +58,7 @@ def load_case(folder, boundaries):
                     # AIV0 owns G0 and both activation passes. AIV1
                     # owns G1..G3 and may have a pack timestamp at 24.
                     total = np.zeros_like(vectors[:, :, :3])
-                    total[:, 0::2, 0] = vectors[:, 0::2, 24]
+                    total[:, 0::2, 0] = vectors[:, 0::2, 24] + vectors[:, 0::2, 27]
                     total[:, 1::2, 0] = vectors[:, 1::2, 25:28].sum(-1)
                     total[:, 0::2, 1:] = vectors[:, 0::2, 28:30] + vectors[:, 0::2, 156:158]
                 elif boundaries in (WAVE_BOUNDARIES, EARLY_BOUNDARIES):
@@ -110,19 +110,47 @@ def core_events(row, cube, host_fold, states):
                 row = row[128:]
         else:
             until(1, '打包输入与序号同步', 'route')
-            until(2, '提前提交 RoCE 输入', 'transfer')
+            sliced = bool(row[30])
+            if sliced and row[96]:
+                until(96, '等首批输入分片', 'wait')
+                until(97, '提交输入分片', 'transfer')
+            until(2, '提交输入后准备' if sliced else '提前提交 RoCE 输入', 'control' if sliced else 'transfer')
             activation = bool(row[3])
-            for group in ([0] if activation else [1, 2, 3]):
-                prefix = f'G{group} '
+
+            def gather(group):
+                nonlocal prefix
+                prefix = (f'分段 {group} ' if sliced else f'G{group} ')
                 event = 3 + 4 * group
-                until(event, '等待分片与本机通知', 'wait')
-                if group == 1 and row[20]:
+                detail = 100 + 5 * group
+                if sliced and row[detail]:
+                    until(detail, '等待 RoCE 分片', 'wait')
+                    until(event, '机内通知', 'transfer')
+                else:
+                    until(event, '等待分片与本机通知', 'wait')
+                if sliced:
+                    until(detail + 1, '等待机内就绪与发起 ID 读取', 'wait')
+                    until(detail + 2, '等待读取 ID', 'transfer')
+                elif group == 1 and row[20]:
                     until(20, '提交对端 G3 输入', 'transfer')
-                until(event + 1, '扫描路由', 'route')
+                until(event + 1, '扫描路由与写直方图', 'route')
+                if sliced:
+                    until(detail + 3, '等待直方图', 'sync')
                 until(event + 2, '直方图与行布局', 'route')
-                until(event + 3, 'MXFP4 GET 与行号发布', 'transfer')
-                if group == 0 and row[20]:
-                    until(20, '提交对端 G2 输入', 'transfer')
+                if sliced:
+                    until(detail + 4, 'MXFP4 GET 与逆映射写回', 'transfer')
+                    until(event + 3, '收集完成通知', 'sync')
+                else:
+                    until(event + 3, 'MXFP4 GET 与行号发布', 'transfer')
+                    if group == 0 and row[20]:
+                        until(20, '提交对端 G2 输入', 'transfer')
+
+            if activation:
+                gather(0)
+            else:
+                gather(1)
+                gather(2)
+                if not sliced:
+                    gather(3)
             for index in range(2):
                 prefix = f'W{index + 1} '
                 if activation:
@@ -137,9 +165,26 @@ def core_events(row, cube, host_fold, states):
                     until(19, '规划回传' if not index else '等待 FC2 与本机通知',
                           'route' if not index else 'wait')
                 if not index:
+                    if sliced and activation:
+                        gather(3)
                     row = row[128:]
             prefix = ''
-            if row[24]:
+            if sliced:
+                if activation:
+                    until(20, '等待 W2 FC2 与本机通知', 'wait')
+                for group, slot in ((1, 20), (2, 24), (3, 25)):
+                    if activation and group == 1:
+                        continue
+                    prefix = f'分段 {group} '
+                    if row[100 + group * 2]:
+                        until(100 + group * 2, '归并与等待其他生产者', 'fold')
+                        until(101 + group * 2, '提交回传 PUT', 'transfer')
+                    until(slot, '归并与发布', 'fold')
+                prefix = ''
+                until(16, '本机归并', 'fold')
+                for g in (1, 2, 3):
+                    until(110 + g, f'等待远端 G{g} 回传', 'wait')
+            elif row[24]:
                 until(20, '等待 W2 FC2 与本机通知' if activation else 'G1 归并与提交', 'wait' if activation else 'fold')
                 until(24, 'G2 归并与提交', 'fold')
                 until(25, 'G3 归并与提交', 'fold')
@@ -149,7 +194,9 @@ def core_events(row, cube, host_fold, states):
                 until(16, 'G2 归并与提交' if activation else 'G3 就绪与归并提交', 'fold')
             until(21, '等待本分片回传', 'wait')
             until(22, '最终归并', 'fold')
-            until(23, 'CQ 回收与读者确认', 'wait')
+            if sliced:
+                until(114, '回收发送 CQ', 'wait')
+            until(23, '读者确认' if sliced else 'CQ 回收与读者确认', 'wait')
         return result
 
     def next_dispatch():
@@ -288,25 +335,78 @@ def core_events(row, cube, host_fold, states):
     return result
 
 
+def sliced_transfers(stamps, times, rank):
+    """Join sender and receiver by absolute peer and QP, without comparing device clocks."""
+    host, lane = divmod(rank, 16)
+    transfers = []
+    for owner in range(24):
+        worker = 2 * owner + 1
+        stripe, peer = divmod(owner, 3)
+        dest = (host + peer + 1) % 4
+        source_rank = dest * 16 + lane
+        row = times[worker]
+        groups = [g for g in (1, 2, 3) if row[229 + 2 * g]]
+        if len(groups) != 1:
+            raise ValueError(f'Expected one return from rank {rank} worker {worker}')
+        group = groups[0]
+        planner = worker - int(group == 3)
+        transfers.append(dict(epoch=int(stamps[worker, 30]), rank=rank, worker=worker,
+                              peer=source_rank, segment=group, stripe=stripe, qp=stripe + 1,
+                              input_put_ns=int(row[97]), return_bytes=int(stamps[planner, 124 + group]) * 4160,
+                              encoded_ns=int(row[228 + 2 * group]), put_ns=int(row[229 + 2 * group]),
+                              cq_ns=int(row[242])))
+    return transfers
+
+
+def transfer_progress(transfers, arrivals):
+    for item in transfers:
+        other, lane = divmod(item['peer'], 16)
+        relative = (item['rank'] // 16 - other) % 4
+        item['receive_ns'] = arrivals[other * 16 + lane][item['stripe']][relative - 1]
+    by_host = [sum(t['return_bytes'] for t in transfers if t['rank'] // 16 == h) for h in range(4)]
+    busiest = int(np.argmax(by_host))
+    report = dict(bytes_by_host=by_host, busiest=busiest)
+    for key, items in [('global', transfers), ('busiest', [t for t in transfers if t['rank'] // 16 == busiest])]:
+        total = sum(t['return_bytes'] for t in items)
+        report[key] = {}
+        for field in ('put_ns', 'receive_ns', 'cq_ns'):
+            report[key][field] = {
+                str(us): sum(t['return_bytes'] for t in items if t[field] <= us * 1000) / total if total else 1.0
+                for us in (375, 425, 450, 475, 500)
+            }
+    return report
+
+
 def core_sample(folder, sample, host_fold):
     reports = json.loads((folder / 'diagnostics.json').read_text())
     replay, call = divmod(sample, len(reports['replay'][0]['rank_max_us']))
     states, ranks, packets = {}, [], []
+    transfers, arrivals = [], []
     for rank in range(64):
         with np.load(folder / 'trace' / f'rank_{rank}' / f'{replay}.npz') as archive:
             stamps = archive['cycles'][call].astype(np.int64)
             if stamps.shape[1] == 24:
                 return None
             if host_fold and stamps.shape[1] == 256:
-                if stamps[0, 31]:
+                if stamps[0, 30] and stamps[0, 31]:
+                    packets.append(int(stamps[:56, 125:128].sum()))
+                elif stamps[0, 31]:
                     packets.append(int(stamps[1:56:2, 94:97].sum()))
                 else:
                     packets.append(int(stamps[:56, [99, 227]].sum()))
             release = int(archive['release'][call])
             rows = np.where(stamps, np.rint((stamps - release) * (1000 / archive['rate'])), 0)
+            if (host_fold and stamps.shape[1] == 256 and stamps[0, 31] and stamps[0, 30]):
+                transfers.extend(sliced_transfers(stamps, rows, rank))
+                # Multiple AIVs decode the same stripe. Use the first observation
+                # of the ordered commit, which can lag the actual arrival.
+                arrivals.append(rows[:56, 239:242].reshape(7, 8, 3).min(0).astype(int).tolist())
             tracks = [core_events(row, i >= 56, host_fold, states) for i, row in enumerate(rows)]
             ranks.append(tracks[56:] + tracks[:56])
     result = dict(states=list(states), ranks=ranks, replay=replay, call=call + reports['discarded_per_replay'])
+    if transfers:
+        result['progress'] = transfer_progress(transfers, arrivals)
+        result['transfers'] = transfers
     if any(packets):
         result['roce_return_rows'] = packets
     return result
@@ -316,6 +416,7 @@ def draw(folder, pdf, timelines, labels, host_fold):
     with np.load(folder / 'trace/rank_0/0.npz') as archive:
         waves = host_fold and archive['cycles'].shape[-1] == 256
         grouped = waves and bool(archive['cycles'][0, 0, 31])
+        sliced = grouped and bool(archive['cycles'][0, 0, 30])
         cooperative = grouped and bool(archive['cycles'][0, 0, 152])
         early = waves and bool(archive['cycles'][0, 0, 47])
         interleaved = waves and bool(archive['cycles'][0, 0, 100])
@@ -339,6 +440,9 @@ def draw(folder, pdf, timelines, labels, host_fold):
     if cooperative:
         boundaries, labels = COOPERATIVE_BOUNDARIES, COOPERATIVE_LABELS
         colors = SOURCE_COLORS[:5] + [COLORS[9], '#8f5e99', '#c38745'] + SOURCE_COLORS[-3:]
+    if sliced:
+        labels = ['Pack', 'Input window', 'FC1 W1 + GET', 'W2 activation + GET', 'First fold + W2 FC2',
+                  'Remote fold 2', 'Remote fold 3', 'Local fold', 'Return wait', 'Decode', 'CQ + readers']
     stamps, counters, durations = load_case(folder, boundaries)
     frontier = stamps.max(axis=(1, 2))
     elapsed = frontier[:, -1]
@@ -352,6 +456,14 @@ def draw(folder, pdf, timelines, labels, host_fold):
                                    ranks=latest.round(3).tolist(), frontier=frontier[typical].round(3).tolist())
     timelines[folder.name].update(cores=core_sample(folder, typical, host_fold), labels=labels, colors=colors)
     stages = np.diff(frontier, axis=-1)
+    if sliced:
+        # Use whole invocations across all 64 ranks for each latency percentile.
+        tail99 = int(np.argmin(np.abs(durations - np.percentile(durations, 99))))
+        for label, index in [('P99', tail99), ('max', tail)]:
+            timelines[folder.name + '_' + label] = dict(
+                p50=median, sample=index, measured=float(durations[index]), selection=label, samples=len(durations),
+                ranks=stamps[index].max(axis=1).round(3).tolist(), frontier=frontier[index].round(3).tolist(),
+                cores=core_sample(folder, index, host_fold), labels=labels, colors=colors)
     fig, axes = plt.subplots(2, 1, figsize=(13, 8), gridspec_kw={'height_ratios': [1, 3]})
     title = folder.name.replace('p99_', 'P99 routing   /   BS ').replace('balanced_', 'Balanced   /   BS ')
     fig.suptitle(f'EP64    {title}', x=.075, y=.965, ha='left', fontsize=19, weight='bold')
@@ -382,7 +494,12 @@ def draw(folder, pdf, timelines, labels, host_fold):
     pdf.savefig(fig)
     plt.close(fig)
     active = counters[..., 2] > 0
+    slow = np.argsort(durations)[-max(1, int(np.ceil(len(durations) * .05))):]
+    fast = np.ones(len(durations), dtype=bool)
+    fast[slow] = False
     return dict(samples=len(durations), p50_us=median, sample_index=typical, sample_us=float(durations[typical]),
+                slowest_five_percent_us=dict(zip(labels, stages[slow].mean(0))),
+                remaining_us=dict(zip(labels, stages[fast].mean(0))) if fast.any() else {},
                 typical_us=dict(zip(labels, stages[typical])), slowest_us=dict(zip(labels, stages[tail])),
                 average_us=dict(zip(labels, stages.mean(0))),
                 mean_active_aiv=active.sum(axis=2).mean(),

@@ -249,27 +249,45 @@ struct Gateway {
         fence<HardEvent::MTE3_S>();
     }
 
+    __aicore__ inline void packRows(GM_ADDR dst, GM_ADDR x, GM_ADDR xScale, uint32_t first, uint32_t rows) const
+    {
+        auto tmp = ub<uint8_t>(0, rows * PayloadBytes);
+        DataCopy(tmp, gm<uint8_t>(x + first * CodeBytes),
+                 DataCopyParams{static_cast<uint16_t>(rows), CodeBytes / 32, 0, ScaleBytes / 32});
+        DataCopy(tmp[CodeBytes], gm<uint8_t>(xScale + first * ScaleBytes),
+                 DataCopyParams{static_cast<uint16_t>(rows), ScaleBytes / 32, 0, CodeBytes / 32});
+        fence<HardEvent::MTE2_MTE3>();
+        DataCopy(gm<uint8_t>(dst), tmp, rows * PayloadBytes);
+        fence<HardEvent::MTE3_MTE2>();
+    }
+
     __aicore__ inline void publish(GM_ADDR x, GM_ADDR xScale, GM_ADDR ids, GM_ADDR weights) const
     {
         auto* packet = base + Inputs + host() * InputBytes;
         auto* scales = packet + batch * CodeBytes;
         auto* meta = scales + batch * ScaleBytes;
         constexpr uint32_t metadataWorker = CodeWorkers + ScaleWorkers;
-        if (Replica && worker < metadataWorker) {
+        if constexpr (HostFold) {
+            // Six packers per QP, plus one for its ID and weight arrays.
+            constexpr uint32_t packers = Vectors / Stripes - 1;
+            const uint32_t stripe = worker % Stripes, part = worker / Stripes;
+            const uint32_t width = batch / Stripes;
+            const uint32_t token = stripeBegin(batch, stripe);
+            auto* slice = packet + token * TokenBytes;
+            if (part == packers) {
+                copy(slice, ids + token * TopK * 4, width * TopK * 4);
+                copy(slice + width * TopK * 4, weights + token * TopK * 4, width * TopK * 4);
+            } else {
+                const uint32_t offset = width * part / packers;
+                const uint32_t rows = width * (part + 1) / packers - offset;
+                packRows(slice + width * RouteBytes + offset * PayloadBytes, x, xScale, token + offset, rows);
+            }
+        } else if (Replica && worker < metadataWorker) {
             // Pack one token's codes and exponents into a single GET. The
             // columns remain K-contiguous for the two CATLASS input layouts.
             const uint32_t first = batch * worker / metadataWorker;
             const uint32_t rows = batch * (worker + 1) / metadataWorker - first;
-            if (rows) {
-                auto tmp = ub<uint8_t>(0, rows * PayloadBytes);
-                DataCopy(tmp, gm<uint8_t>(x + first * CodeBytes),
-                         DataCopyParams{static_cast<uint16_t>(rows), CodeBytes / 32, 0, ScaleBytes / 32});
-                DataCopy(tmp[CodeBytes], gm<uint8_t>(xScale + first * ScaleBytes),
-                         DataCopyParams{static_cast<uint16_t>(rows), ScaleBytes / 32, 0, CodeBytes / 32});
-                fence<HardEvent::MTE2_MTE3>();
-                DataCopy(gm<uint8_t>(packet + first * PayloadBytes), tmp, rows * PayloadBytes);
-                fence<HardEvent::MTE3_MTE2>();
-            }
+            if (rows) packRows(packet + first * PayloadBytes, x, xScale, first, rows);
         } else if (worker < CodeWorkers) {
             const auto part = inputSlice(batch * CodeBytes, worker, CodeWorkers);
             copy(packet + part.offset, x + part.offset, part.bytes);
@@ -291,7 +309,7 @@ struct Gateway {
             // Packing also fences all reads of the previous generation.
             // Only QP owners and AIV0 (cube launch) need the new value.
             if (worker == metadataWorker + 2) publishEpoch();
-            else if (worker % 2 == 0 || worker / 2 < Lanes)
+            else if (worker % 2 == 0 || worker / 2 < RemoteHosts * Stripes)
                 RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + Sequence), epoch, rank);
             trace.mark(1);
             return;

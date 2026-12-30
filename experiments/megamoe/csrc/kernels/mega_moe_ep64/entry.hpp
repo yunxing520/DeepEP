@@ -446,21 +446,28 @@ struct Router : Gateway {
         }
     }
 
-    // AIV0 gathers local rows while AIV1 fetches the next three sources
-    // in dependency order. The first eight cores of each role retain their
-    // (peer, stripe) QPs from input submission through CQ retirement.
-    __aicore__ inline Gateway queue(uint32_t group) const
+    // The same odd AIV owns each (source, stripe) queue until CQ drain.
+    __aicore__ inline Gateway queue(Slice slice) const
     {
         Gateway owner = *this;
-        owner.worker = sourceHost(host(), group) * Stripes + worker / 2 % Stripes;
+        owner.worker = sourceHost(host(), slice.peer) * Stripes + slice.stripe;
         return owner;
     }
 
-    __aicore__ inline void sendInput(uint32_t group) const
+    __aicore__ inline void sendInput() const
     {
-        if (worker / 2 >= Stripes) return;
-        queue(group).exchange<false>();
-        if (group != 3) trace.event(20);
+        const uint32_t owner = worker / 2;
+        if (owner >= RemoteHosts * Stripes) return;
+        const auto slice = remoteSlice(owner);
+        // Grant the first token window priority without a grid barrier.
+        if (slice.stripe >= LaunchStripes) {
+            const auto source = sourceHost(host(), slice.peer);
+            const auto gate = transfer(false, host(), source, slice.stripe % LaunchStripes, batch, 0);
+            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + gate.wait), epoch, source * Lanes + lane());
+        }
+        trace.event(96);
+        queue(slice).exchange<false>();
+        trace.event(97);
     }
 
     __aicore__ inline void announce(uint32_t region, uint32_t slot, uint32_t qp) const
@@ -474,58 +481,76 @@ struct Router : Gateway {
     __aicore__ inline void gatherSource(uint32_t group) const
     {
         const uint32_t id = worker / 2;
-        const uint32_t source = sourceHost(host(), group);
+        const auto segment = segmentFor(group);
+        const uint32_t width = batch / Stripes;
         const Wave wave{base, epoch, group / 2};
-        const uint32_t first = id * Lanes * batch / Cubes;
-        const uint32_t length = (id + 1) * Lanes * batch / Cubes - first;
+        const uint32_t total = segment.count * Lanes * width;
+        const uint32_t first = id * total / Cubes;
+        const uint32_t length = (id + 1) * total / Cubes - first;
         const uint32_t event = 3 + group * 4;
+        const uint32_t detail = 100 + group * 5;
         if (id < Lanes) {
             if (group) {
-                for (uint32_t s = 0; s < Stripes; ++s) {
-                    const auto input = transfer(false, host(), source, s, batch, 0);
-                    RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + input.wait),
-                                   epoch, source * Lanes + lane());
+                // A commit covers both metadata and payload, including empty routes.
+                for (uint32_t pos = 0; pos < segment.count; ++pos) {
+                    const auto slice = remoteSlice(segment.first + pos);
+                    const auto source = sourceHost(host(), slice.peer);
+                    const auto input = transfer(false, host(), source, slice.stripe, batch, 0);
+                    RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + input.wait), epoch,
+                                   source * Lanes + lane());
+                    if (id == pos) trace.event(120 + group);
                 }
             }
+            trace.event(detail);
             announce(InputReady, group, group);
         }
         trace.event(event);
-        // G1 is the only remote input needed for wave 0. Submit the
-        // opposite direction (the peer's G3) before reusing UB for GET.
-        if (group == 1) sendInput(1);
-        constexpr uint32_t entries = 2560;
-        static_assert(((Lanes * MaxBatch + Cubes - 1) / Cubes) * TopK <= entries);
+        constexpr uint32_t entries = 4096;
+        constexpr uint32_t maxPieces = 8;
+        static_assert((4 * RemoteHosts * Lanes + Cubes - 1) / Cubes + 1 <= maxPieces);
+        static_assert(((4 * RemoteHosts * Lanes * MaxStripeTokens + Cubes - 1) / Cubes) * TopK <= entries);
         auto ids = ub<uint32_t>(0, entries);
         auto hits = ub<int32_t>(20480, entries);
         auto size = ub<int32_t>(40960, 8);
         auto hist = ub<uint32_t>(41472, World * 16);
         auto prefixes = ub<uint32_t>(45568, 64);
         auto index = ub<uint32_t>(46080, entries);
-        auto plan = ub<uint64_t>(58368, 12);
+        auto plan = ub<uint64_t>(63488, 12);
         constexpr uint32_t chunk = 32;
         auto stage = ub<uint8_t>(67584, 2 * chunk * PayloadBytes);
         static_assert(67584 + 2 * chunk * PayloadBytes <= 248 * 1024);
-        // Less than one source rank per worker. A slice can straddle a lane.
-        uint64_t inputs[2] = {}, maps[2] = {};
-        uint32_t spans[3] = {}, segments = 0;
+        uint64_t inputs[maxPieces] = {}, maps[maxPieces] = {};
+        uint32_t spans[maxPieces + 1] = {}, segments = 0;
+        // Assign consecutive stripes of the same lane together. Each lane's
+        // notification covers precisely the input range consumed by this group.
+        uint32_t previousPeer = InvalidSlot;
         for (uint32_t start = first; start < first + length;) {
-            const uint32_t peer = host() * Lanes + start / batch;
-            const uint32_t t = start % batch;
+            const uint32_t piece = start / width;
+            const uint32_t peer = host() * Lanes + piece / segment.count;
+            const uint32_t pos = piece % segment.count;
+            const auto slice = group ? remoteSlice(segment.first + pos) : Slice{0, pos};
+            const uint32_t source = sourceHost(host(), slice.peer);
+            const uint32_t t = start % width;
             const uint32_t left = first + length - start;
-            const uint32_t rows = batch - t < left ? batch - t : left;
-            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + InputReady +
-                           (group * Lanes + peer % Lanes) * Line), epoch, peer);
+            const uint32_t rows = width - t < left ? width - t : left;
+            if (peer != previousPeer) {
+                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + InputReady +
+                               (group * Lanes + peer % Lanes) * Line), epoch, peer);
+                previousPeer = peer;
+            }
             auto* ptr = peerBase(peer);
-            auto* input = ptr + Inputs + source * InputBytes;
-            inputs[segments] = reinterpret_cast<uint64_t>(input + t * PayloadBytes);
+            const uint32_t token = stripeBegin(batch, slice.stripe);
+            auto* input = ptr + Inputs + source * InputBytes + token * TokenBytes;
+            inputs[segments] = reinterpret_cast<uint64_t>(input + width * RouteBytes + t * PayloadBytes);
             maps[segments] = reinterpret_cast<uint64_t>(ptr + WaveMap +
-                (source * Lanes + lane()) * MetadataStride + t * TopK * 4);
-            DataCopy(ids[(start - first) * TopK], gm<uint32_t>(input + batch * PayloadBytes + t * TopK * 4),
-                     rows * TopK);
+                (source * Lanes + lane()) * MetadataStride + (token + t) * TopK * 4);
+            DataCopy(ids[(start - first) * TopK], gm<uint32_t>(input + t * TopK * 4), rows * TopK);
             start += rows;
             spans[++segments] = start - first;
         }
+        trace.event(detail + 1);
         fence<HardEvent::MTE2_V>();
+        trace.event(detail + 2);
         asc_vf_call<compactRoutes>(reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),
                                    reinterpret_cast<__ubuf__ int32_t*>(hits.GetPhyAddr()),
                                    reinterpret_cast<__ubuf__ int32_t*>(size.GetPhyAddr()), length * TopK, rank * Experts);
@@ -544,6 +569,7 @@ struct Router : Gateway {
         trace.event(event + 1);
         for (uint32_t i = 0; i < Cubes; ++i) wave.wait(HistogramReady, group * Cubes + i);
         fence<HardEvent::S_MTE2>();
+        trace.event(detail + 3);
         DataCopy(hist, gm<uint32_t>(table), Cubes * 16);
         fence<HardEvent::MTE2_V>();
         asc_vf_call<rankPrefixes>(reinterpret_cast<__ubuf__ uint32_t*>(hist.GetPhyAddr()),
@@ -572,6 +598,7 @@ struct Router : Gateway {
         // MTE2 reads the next chunk while MTE3 scatters the previous
         // one. Neighboring TopK hits for a token share a single peer read.
         for (uint32_t slot = 0; slot < 2; ++slot) SetFlag<HardEvent::MTE3_MTE2>(slot);
+        uint32_t piece = 0;
         for (uint32_t start = 0; start < n; start += chunk) {
             const auto slot = (start / chunk) % 2;
             const uint32_t count = n - start < chunk ? n - start : chunk;
@@ -586,8 +613,8 @@ struct Router : Gateway {
                 const uint32_t t = j / TopK;
                 if (t == previous) continue;
                 previous = t;
-                const uint32_t segment = t >= spans[1];
-                auto* src = reinterpret_cast<GM_ADDR>(inputs[segment]) + (t - spans[segment]) * PayloadBytes;
+                while (t >= spans[piece + 1]) ++piece;
+                auto* src = reinterpret_cast<GM_ADDR>(inputs[piece]) + (t - spans[piece]) * PayloadBytes;
                 DataCopy(stage[(slot * chunk + i) * PayloadBytes], gm<uint8_t>(src), PayloadBytes);
             }
             fence<HardEvent::MTE2_MTE3>();
@@ -609,6 +636,7 @@ struct Router : Gateway {
                      (spans[i + 1] - spans[i]) * TopK);
         }
         fence<HardEvent::MTE3_S>();
+        trace.event(detail + 4);
         wave.publish(GatherReady, group * Cubes + id);
         if (id == 0) {
             for (uint32_t i = 0; i < Cubes; ++i) wave.wait(GatherReady, group * Cubes + i);
@@ -624,18 +652,18 @@ struct Router : Gateway {
     // from the source's IDs and receive slots from its own IDs.
     __aicore__ inline void planSource(uint32_t group) const
     {
-        const uint32_t stripe = worker / 2;
-        if (stripe >= Stripes) return;
-        const uint32_t source = sourceHost(host(), group);
-        const uint32_t first = stripeBegin(batch, stripe);
-        const uint32_t width = stripeBegin(batch, stripe + 1) - first;
+        const auto task = foldTask(worker, group);
+        if (worker / 2 != (group ? task.slice.owner() : task.slice.stripe)) return;
+        const auto source = sourceHost(host(), task.slice.peer);
+        const auto first = stripeBegin(batch, task.slice.stripe);
+        const auto width = batch / Stripes;
         const uint32_t address = (source * MaxBatch + first) * 4;
         auto ids = ub<uint32_t>(0, MaxStripeTokens * TopK);
         auto own = ub<uint32_t>(4096, MaxStripeTokens * TopK);
         auto slots = ub<uint32_t>(8192, MaxStripeTokens);
         auto receive = ub<uint32_t>(8704, MaxStripeTokens);
         auto cuts = ub<uint32_t>(9216, 16);
-        auto* meta = base + Inputs + batch * PayloadBytes + first * TopK * 4;
+        auto* meta = base + Inputs + first * TokenBytes;
         DataCopy(ids, gm<uint32_t>(meta + source * InputBytes), width * TopK);
         if (group) DataCopy(own, gm<uint32_t>(meta + host() * InputBytes), width * TopK);
         fence<HardEvent::MTE2_S>();
@@ -654,11 +682,11 @@ struct Router : Gateway {
             incoming += remote;
             cost[t + 1] = cost[t] + foldCost(hits);
         }
-        const auto workers = stripeWorkers(stripe, group);
+        const auto workers = task.workers;
         for (uint32_t i = 0; i <= workers; ++i)
             cuts.SetValue(i, splitStripe(cost, width, workers, i));
         cuts.SetValue(15, packets);
-        const uint32_t slot = group * Stripes + stripe;
+        const uint32_t slot = task.slice.slot();
         fence<HardEvent::S_MTE3>();
         DataCopy(gm<uint32_t>(base + WaveSlots + address), slots, width);
         DataCopy(gm<uint32_t>(base + WaveReceive + address), receive, width);
@@ -666,7 +694,7 @@ struct Router : Gateway {
         fence<HardEvent::MTE3_S>();
         Wave{base, epoch, group / 2}.publish(PlanReady, slot);
 #ifdef DEEPEP_EP64_CORE_TRACE
-        if (group) trace.counter(93 + group, packets);
+        if (group) trace.counter(124 + group, packets);
 #endif
     }
 
@@ -682,12 +710,13 @@ struct Router : Gateway {
 
     __aicore__ inline void foldSource(uint32_t group) const
     {
-        const uint32_t stripe = worker / 2 % Stripes;
-        const uint32_t part = foldPart(worker, group);
-        const uint32_t firstToken = stripeBegin(batch, stripe);
-        const uint32_t width = stripeBegin(batch, stripe + 1) - firstToken;
-        const uint32_t source = sourceHost(host(), group);
-        const uint32_t slot = group * Stripes + stripe;
+        const auto task = foldTask(worker, group);
+        const auto stripe = task.slice.stripe;
+        const auto part = task.part;
+        const auto firstToken = stripeBegin(batch, stripe);
+        const auto width = batch / Stripes;
+        const uint32_t source = sourceHost(host(), task.slice.peer);
+        const auto slot = task.slice.slot();
         const Wave wave{base, epoch, group / 2};
         wave.wait(PlanReady, slot);
         auto cuts = ub<uint32_t>(12544, 16);
@@ -715,10 +744,11 @@ struct Router : Gateway {
         for (uint32_t first = begin; first < end; first += 16) {
             const uint32_t stop = first + 16 < end ? first + 16 : end;
             const uint32_t entries = (stop - first) * TopK;
-            auto* meta = base + Inputs + source * InputBytes + batch * PayloadBytes;
+            auto* meta = base + Inputs + source * InputBytes + firstToken * TokenBytes;
+            const uint32_t offset = first - firstToken;
             fence<HardEvent::S_MTE2>();
-            DataCopy(ids, gm<uint32_t>(meta + first * TopK * 4), entries);
-            DataCopy(weights, gm<float>(meta + (batch + first) * TopK * 4), entries);
+            DataCopy(ids, gm<uint32_t>(meta + offset * TopK * 4), entries);
+            DataCopy(weights, gm<float>(meta + (width + offset) * TopK * 4), entries);
             fence<HardEvent::MTE2_S>();
             // Only wait for lanes whose inverse maps and BF16 rows are used.
             // Reading the maps before the matching commit can see stale rows.
@@ -797,16 +827,18 @@ struct Router : Gateway {
         const uint32_t startFlag = slot * MaxFoldParts;
         wave.publish(FoldReady, startFlag + part);
         if (part != 0) return;
-        const auto workers = stripeWorkers(stripe, group);
+        const auto workers = task.workers;
         for (uint32_t i = 1; i < workers; ++i)
             wave.wait(FoldReady, startFlag + i);
         if (group) {
             // A source may publish the next input once all of its returns
             // arrive. The last stripe also covers lanes with zero local hits.
-            if (stripe == Stripes - 1)
+            if (stripe == FirstStripes - 1 || stripe == Stripes - 1)
                 for (uint32_t i = 0; i < Lanes; ++i)
                     wave.wait(DownReady, wave.index * Lanes + i);
-            queue(group).exchange<true>(packets);
+            trace.event(100 + 2 * group);
+            queue(task.slice).exchange<true>(packets);
+            trace.event(101 + 2 * group);
         }
         wave.publish(StripeReady, slot);
     }
@@ -852,6 +884,7 @@ struct Router : Gateway {
             const auto packet = transfer(true, host(), peer, stripe, batch, 0);
             RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
                            epoch, peer * Lanes + lane());
+            trace.event(110 + g);
         }
         trace.mark(21);
         auto slots = ub<uint32_t>(8192, Hosts * MaxBatch);
@@ -881,12 +914,9 @@ struct Router : Gateway {
             fence<HardEvent::MTE3_V>();
         }
         trace.mark(22);
-        if (worker / 2 < Stripes) {
-            if (worker % 2) {
-                queue(1).retire();
-                queue(3).retire();
-            } else queue(2).retire();
-        }
+        if (worker % 2 && worker / 2 < RemoteHosts * Stripes)
+            queue(remoteSlice(worker / 2)).retire();
+        trace.event(114);
         releaseReaders();
         PipeBarrier<PIPE_ALL>();
         trace.mark(23);
@@ -1025,26 +1055,30 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             if (!index) trace = trace.nextWave();
         }
 #elif defined(__DAV_C310_VEC__)
-        // The previous host consumes our input first. Give its QPs a head
-        // start while the even AIVs are gathering the local source.
-        if (router.worker % 2) router.sendInput(3);
+        if (router.worker % 2) router.sendInput();
         trace.mark(2);
+#ifdef DEEPEP_EP64_CORE_TRACE
+        trace.counter(30, epoch);
+#endif
         if (router.worker % 2 == 0) {
             asc_sync_intra_arrive(PIPE_MTE3, LaunchCredit);
             router.gatherSource(0);
-            router.sendInput(2);
             router.planSource(0);
             router.activate(clamp, nullptr, {base, epoch, 0});
             trace.mark(19);
+            // DrainedCredit has returned both UB slots. The final gather
+            // may now overlap the first remote fold on AIV1.
+            router.gatherSource(3);
+            router.planSource(3);
             router.trace = trace.nextWave();
             router.activate(clamp, nullptr, {base, epoch, 1});
             router.trace.mark(19);
             router.announceDown(1);
         } else {
-            for (uint32_t g = 1; g < Hosts; ++g) {
-                router.gatherSource(g);
-                router.planSource(g);
-            }
+            router.gatherSource(1);
+            router.planSource(1);
+            router.gatherSource(2);
+            router.planSource(2);
             trace.mark(19);
             router.announceDown(0);
             router.trace = trace.nextWave();
