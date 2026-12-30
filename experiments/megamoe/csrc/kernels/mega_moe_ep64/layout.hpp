@@ -11,6 +11,12 @@ constexpr bool Replica = true;
 #else
 constexpr bool Replica = false;
 #endif
+#ifdef DEEPEP_EP64_HOST_FOLD
+constexpr bool HostFold = true;
+static_assert(Replica);
+#else
+constexpr bool HostFold = false;
+#endif
 constexpr uint32_t Experts = Replica ? 11 : 10;
 constexpr uint32_t MaxBatch = 512, MaxSlots = MaxBatch * TopK;
 // Before compaction a slot can receive at most one hit per source token.
@@ -130,6 +136,13 @@ constexpr uint32_t Returned = Inputs + Hosts * InputBytes;
 constexpr uint32_t Inbox = Returned + Hosts * PartialBytes;
 constexpr uint32_t Send = Inbox + Hosts * PartialBytes;
 constexpr uint32_t Dispatch = Send + Rows * PacketBytes;
+// Host folding reuses the two rank packet regions for raw BF16 expert rows.
+// Only one packet per token and host is needed on either side of RoCE.
+constexpr uint32_t HostPartials = Returned;
+constexpr uint32_t HostSend = Send;
+constexpr uint32_t HostInbox = HostSend + Hosts * MaxBatch * PacketBytes;
+static_assert(HostPartials + Hosts * MaxSlots * H * 2 <= HostSend);
+static_assert(!HostFold || HostInbox + Hosts * MaxBatch * PacketBytes <= Dispatch);
 constexpr uint32_t DispatchScale = Dispatch + Rows * H / 2;
 constexpr uint32_t Hidden = DispatchScale + Rows * ScaleBytes;
 constexpr uint32_t HiddenScale = Hidden + Rows * I / 2;
@@ -174,6 +187,13 @@ constexpr Transfer transfer(bool returning, uint32_t host, uint32_t remote, uint
 {
     const uint32_t group = activeStripes(batch) * Line;
     const uint32_t inputChunk = (batch * TokenBytes + group - 1) / group * Line;
+    if (HostFold && returning) {
+        const uint32_t first = stripe * stripeTokens(batch);
+        const uint32_t flags = NetworkFlags + (Hosts * Stripes + stripe) * Line;
+        return {HostSend + (remote * MaxBatch + first) * PacketBytes,
+                HostInbox + (host * MaxBatch + first) * PacketBytes, stripeTokens(batch) * PacketBytes,
+                flags + host * Stripes * Line, flags + remote * Stripes * Line};
+    }
     const uint32_t offset = returning ? stripe * stripeTokens(batch) * TopK * PacketBytes : stripe * inputChunk;
     const uint32_t bytes = returning ? packets * PacketBytes : inputChunk;
     const uint32_t src = returning ? Returned + remote * PartialBytes : Inputs + host * InputBytes;

@@ -15,11 +15,12 @@ namespace py = pybind11;
 
 namespace {
 void Ep64Forward(uint64_t address, uint64_t capacity, uint32_t epoch, float clamp,
-                 const std::array<torch::Tensor, 10>& tensors)
+                 const std::array<torch::Tensor, 10>& tensors, bool host_fold)
 {
     using namespace deepep::megamoe;
     const int64_t slots = tensors[4].size(0);
     TORCH_CHECK(slots == 10 || slots == 11, "Expected 10 primary experts and optionally one replica");
+    TORCH_CHECK(!host_fold || slots == 11, "EP64 host folding requires the 10+1 layout");
     const auto bytes = slots == 11 ? MegaMoeImpl::EP64::ReplicaWorkspaceBytes : MegaMoeImpl::EP64::WorkspaceBytes;
     TORCH_CHECK(address && address % 512 == 0 && capacity >= bytes && epoch != 0,
                 "EP64 requires a 512-byte aligned SHMEM workspace of at least ", bytes, " bytes and a nonzero epoch");
@@ -49,12 +50,19 @@ void Ep64Forward(uint64_t address, uint64_t capacity, uint32_t epoch, float clam
     const bool trace = tensors[9].numel() != 16;
     check(9, at::kInt, {trace ? 16 + 84 * 24 * 2 : 16});
     if (epoch == 1) {
+        if (host_fold) {
+            const int first = aclshmem_my_pe() / 16 * 16;
+            for (int peer = first; peer < first + 16; ++peer) {
+                TORCH_CHECK(aclshmem_ptr(reinterpret_cast<void*>(address), peer),
+                            "EP64 host folding requires local peer access for rank ", peer);
+            }
+        }
         const auto platform = GetPlatformInfo();
         TORCH_CHECK(platform.block_dim == 28 && platform.aiv == 56 && platform.ub >= 248U * 1024U,
                     "EP64 MXFP4 requires 28 AIC / 56 AIV and 248 KiB UB");
     }
     launch_ep64_jit(stream.stream(), reinterpret_cast<void*>(address), pointers, aclshmem_my_pe(),
-                    batch, epoch, clamp, shmemx_get_ffts_config(), slots == 11, trace);
+                    batch, epoch, clamp, shmemx_get_ffts_config(), slots == 11, trace, host_fold && batch >= 448);
 }
 }  // namespace
 
@@ -63,7 +71,8 @@ PYBIND11_MODULE(_C, module)
     using deepep::megamoe::Plan;
     module.attr("ep64_workspace_bytes") = MegaMoeImpl::EP64::WorkspaceBytes;
     module.attr("ep64_replica_workspace_bytes") = MegaMoeImpl::EP64::ReplicaWorkspaceBytes;
-    module.def("_ep64_mxfp4_forward", &Ep64Forward);
+    module.def("_ep64_mxfp4_forward", &Ep64Forward, py::arg("address"), py::arg("capacity"), py::arg("epoch"),
+               py::arg("clamp"), py::arg("tensors"), py::arg("host_fold") = false);
     module.def("_ep64_clock", [](uint64_t address, uint64_t capacity, torch::Tensor samples, uint32_t pass) {
         using namespace deepep::megamoe;
         const auto stream = c10_npu::getCurrentNPUStream();

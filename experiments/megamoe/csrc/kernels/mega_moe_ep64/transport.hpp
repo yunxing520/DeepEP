@@ -69,6 +69,12 @@ struct Gateway {
     __aicore__ inline uint32_t host() const { return rank / Lanes; }
     __aicore__ inline uint32_t lane() const { return rank % Lanes; }
 
+    __aicore__ inline GM_ADDR peerBase(uint32_t peer) const
+    {
+        if (peer == rank) return base;
+        return reinterpret_cast<GM_ADDR>(aclshmem_ptr(base, peer));
+    }
+
     // Both addresses use the caller's symmetric base. The SDK translates the
     // GET source or PUT destination. Self transfers stay on this card.
     __aicore__ inline void fetch(LocalRoute route, uint32_t dst, uint32_t src, uint32_t bytes) const
@@ -222,7 +228,7 @@ struct Gateway {
         } else if (worker < metadataWorker) {
             const auto part = inputSlice(batch * ScaleBytes, worker - CodeWorkers, ScaleWorkers);
             copy(scales + part.offset, xScale + part.offset, part.bytes);
-        } else if (worker == metadataWorker && !Replica) {
+        } else if (worker == metadataWorker && (!Replica || HostFold)) {
             copy(meta, ids, batch * TopK * sizeof(uint32_t));
         } else if (worker == metadataWorker + 1) {
             copy(meta + batch * TopK * sizeof(uint32_t), weights, batch * TopK * sizeof(float));
@@ -232,7 +238,7 @@ struct Gateway {
             fence<HardEvent::S_MTE3>();
             DataCopy(gm<uint32_t>(base + Sequence), seq, 8);
         }
-        if (Replica && worker < activeStripes(batch)) publishRoutes(ids, meta);
+        if (Replica && !HostFold && worker < activeStripes(batch)) publishRoutes(ids, meta);
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
         trace.mark(1);

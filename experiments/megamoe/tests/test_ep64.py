@@ -80,6 +80,7 @@ def test_ep64_dispatch_passes_through_prepacked_input(monkeypatch):
     op = EP64MXFP4.__new__(EP64MXFP4)
     op.runtime = SimpleNamespace(ensure_alive=lambda: None, capacity=208 << 20)
     op.address, op.stream, op.epoch, op.clamp = 512, stream, 0, 20.0
+    op.host_fold = False
     op.projections = [object() for _ in range(4)]
     op.stats = torch.empty(16, dtype=torch.int32)
     op.launch = lambda *args: calls.append(args)
@@ -91,7 +92,8 @@ def test_ep64_dispatch_passes_through_prepacked_input(monkeypatch):
     assert result.dtype == torch.bfloat16 and result.shape == (4, 4096)
     assert len(calls) == op.epoch == 1
     expected = (codes, scales, ids, coeff, *op.projections, result, op.stats)
-    assert all(a is b for a, b in zip(calls[0][-1], expected, strict=True))
+    assert calls[0][-1] is False
+    assert all(a is b for a, b in zip(calls[0][-2], expected, strict=True))
     for x, sf in ((codes.bfloat16(), scales), (codes, scales[:, :64]), (codes, scales.float())):
         with pytest.raises(ValueError, match="E2M1"):
             op.forward(x, sf, ids, coeff)
