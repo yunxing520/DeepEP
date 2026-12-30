@@ -113,7 +113,8 @@ def core_events(row, cube, host_fold, states):
         else:
             until(1, '打包输入与序号同步', 'route')
             sliced = bool(row[30])
-            if sliced and row[96]:
+            late_submit = sliced and row[96] > row[2]
+            if sliced and row[96] and not late_submit:
                 until(96, '等首批输入分片', 'wait')
                 until(97, '提交输入分片', 'transfer')
             until(2, '提交输入后准备' if sliced else '提前提交 RoCE 输入', 'control' if sliced else 'transfer')
@@ -150,6 +151,9 @@ def core_events(row, cube, host_fold, states):
                 gather(0)
             else:
                 gather(1)
+                if late_submit:
+                    until(96, '准备尾批输入', 'control')
+                    until(97, '提交尾批输入分片', 'transfer')
                 gather(2)
                 if not sliced:
                     gather(3)

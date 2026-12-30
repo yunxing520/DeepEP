@@ -454,13 +454,17 @@ struct Router : Gateway {
         return owner;
     }
 
-    __aicore__ inline void sendInput() const
+    __aicore__ inline void sendInput(bool tail) const
     {
         const uint32_t owner = worker / 2;
         if (owner >= RemoteHosts * Stripes) return;
         const auto slice = remoteSlice(owner);
+        // Leave the last group off the NIC until D0 has been gathered.
+        // G2 can then use the bandwidth during the first projection. No
+        // worker waits for G2 on its way to the D0 histogram barrier.
+        if (tail != (owner >= segmentFor(3).first)) return;
         // Grant the first token window priority without a grid barrier.
-        if (slice.stripe >= LaunchStripes) {
+        if (!tail && slice.stripe >= LaunchStripes) {
             const auto source = sourceHost(host(), slice.peer);
             const auto gate = transfer(false, host(), source, slice.stripe % LaunchStripes, batch, 0);
             RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + gate.wait), epoch, source * Lanes + lane());
@@ -1099,7 +1103,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             if (!index) trace = trace.nextWave();
         }
 #elif defined(__DAV_C310_VEC__)
-        if (router.worker % 2) router.sendInput();
+        if (router.worker % 2) router.sendInput(false);
         trace.mark(2);
 #ifdef DEEPEP_EP64_CORE_TRACE
         trace.counter(30, epoch);
@@ -1122,6 +1126,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.announceDown(downPhase(2));
         } else {
             router.gatherSource(1);
+            router.sendInput(true);
             router.planSource(1);
             router.gatherSource(2);
             router.planSource(2);
