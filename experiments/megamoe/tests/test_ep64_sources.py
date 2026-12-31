@@ -188,6 +188,7 @@ int main(int argc, char**) {
                         if (task.slice.slot() != slice.slot()) continue;
                         const auto owner = peer ? slice.owner() : stripe;
                         if (worker / 2 == owner && worker % 2 == (group != 0)) {
+                            if (group == 3) assert(worker / 2 >= FirstOwners);
                             ++planners;
                         }
                         if (oddFoldOnly(group) && worker % 2 == 0) continue;

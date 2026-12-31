@@ -541,7 +541,7 @@ struct Router : Gateway {
 
     __aicore__ inline void gatherSource(uint32_t group) const
     {
-        constexpr uint32_t readers = Cubes;
+        const uint32_t readers = group == 3 ? ThirdReaders : Cubes;
         const uint32_t id = worker / 2 - (Cubes - readers);
         const auto segment = segmentFor(group);
         // Use a uniform virtual pitch to assign pieces without a prefix
@@ -1288,8 +1288,10 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.announceMaps(0);
             // Keep two groups of GETs in front of the return pipeline.
             for (uint32_t group = 2; group <= DownPhases; ++group) {
-                router.gatherSource(group);
-                router.planSource(group);
+                if (group != 3 || router.worker / 2 >= FirstOwners) {
+                    router.gatherSource(group);
+                    router.planSource(group);
+                }
                 if (group > 2) {
                     uint32_t ready = 0;
                     router.foldSource(group - 2, ready);

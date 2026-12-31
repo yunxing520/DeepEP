@@ -144,6 +144,13 @@ EP64_INLINE constexpr uint32_t gatherStripes(uint32_t group)
     return segmentFor(group).count + (group == localGroup(LocalFirst) || group == DownPhases);
 }
 
+// Leave the first return queues free while the other odd AIVs read G3.
+// The input and output QPs for a stripe stay on their original owner.
+constexpr uint32_t FirstOwners = FirstStripes * RemoteHosts;
+constexpr uint32_t ThirdReaders = Cubes - FirstOwners;
+static_assert(ThirdReaders >= Lanes && segmentFor(3).first >= FirstOwners);
+static_assert(gatherStripes(3) * Lanes * MaxStripeTokens * TopK <= ThirdReaders * MaxSlots);
+
 EP64_INLINE constexpr Slice gatherSlice(uint32_t group, uint32_t position)
 {
     if (!group) return {0, position};

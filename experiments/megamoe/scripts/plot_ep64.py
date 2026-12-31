@@ -147,13 +147,14 @@ def multi_transfers(stamps, times, rank, phases):
     host, lane = divmod(rank, 16)
     batch, width = map(int, stamps[0, 10:12])
     result = []
+    starts = [16 + w * 30 for w in range(phases)]
+    observers = [np.flatnonzero(stamps[1:56:2, start + 25]) * 2 + 1 for start in starts]
     for owner in range(24):
         worker = owner * 2 + 1
         stripe, peer = divmod(owner, 3)
-        starts = [16 + w * 30 for w in range(phases)]
         phase, = [w for w, start in enumerate(starts) if stamps[worker, start + 16]]
         start = starts[phase]
-        observer = (owner - 3 * (phase * 8 // phases)) * 2 + 1
+        observer = observers[phase][owner - 3 * (phase * 8 // phases)]
         count = (stripe_tokens(batch, stripe) + width - 1) // width
         rows = stamps[worker, start + 21:start + 21 + count]
         if rows.sum() != stamps[worker, start + 7]:
