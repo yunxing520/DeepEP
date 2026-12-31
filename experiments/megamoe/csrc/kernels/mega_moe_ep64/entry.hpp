@@ -833,6 +833,28 @@ struct Router : Gateway {
     }
 
     static constexpr uint32_t chunkRows = 12;
+    static constexpr uint32_t foldTokens = 16;
+    static constexpr uint32_t flagStart = 12800;
+    static constexpr uint32_t sumStart = flagStart + foldTokens * TopK * 32;
+    static_assert(sumStart + (H + 64) * sizeof(float) <= 36864);
+
+    // Take one snapshot for the whole fold window. On ready windows the
+    // following banks can issue BF16 reads without another MTE2_S round trip.
+    __aicore__ inline void probeWindow(LocalTensor<uint32_t> flags, LocalTensor<uint32_t> map,
+                                      const uint64_t* peers, const uint16_t* positions,
+                                      uint32_t hits, uint32_t entries, uint32_t bank) const
+    {
+        fence<HardEvent::S_MTE2>();
+        for (uint32_t i = 0; i < hits; ++i) {
+            const uint32_t laneId = positions[i] >> 8;
+            const uint32_t index = positions[i] & 255;
+            const uint32_t row = bank * WaveRows + map.GetValue(laneId * entries + index);
+            const uint64_t address = peers[laneId] + RowReady + (row / SectorRows) * Line;
+            DataCopy(flags[i * 8], gm<uint32_t>(reinterpret_cast<GM_ADDR>(address)), 8);
+        }
+        fence<HardEvent::MTE2_S>();
+        fence<HardEvent::S_MTE2>();
+    }
 
     // The row flags live in the same peer GM as the BF16 outputs. Fetch
     // ready contributions immediately, retaining their original TopK slots
@@ -840,20 +862,26 @@ struct Router : Gateway {
     __aicore__ inline void readContributions(LocalTensor<bfloat16_t> rows, LocalTensor<float> coeff,
                                             LocalTensor<uint32_t> map, LocalTensor<float> weights,
                                             const uint64_t* peers, const uint16_t* positions,
-                                            uint32_t count, uint32_t entries, uint32_t bank) const
+                                            uint32_t count, uint32_t entries, uint32_t bank,
+                                            LocalTensor<uint32_t> flags) const
     {
-        auto flags = ub<uint32_t>(12800, chunkRows * 8);
         uint64_t markers[chunkRows], data[chunkRows];
         const uint32_t bankRow = bank * WaveRows;
+        uint32_t pending = 0;
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t laneId = positions[i] >> 8;
             const uint32_t index = positions[i] & 255;
             const uint32_t row = bankRow + map.GetValue(laneId * entries + index);
-            markers[i] = peers[laneId] + RowReady + (row / SectorRows) * Line;
             data[i] = peers[laneId] + WaveDown + row * H * 2;
             coeff.SetValue(i, weights.GetValue(index));
+            if (flags.GetValue(i * 8) == epoch) {
+                DataCopy(rows[i * H], gm<bfloat16_t>(reinterpret_cast<GM_ADDR>(data[i])), H);
+            } else {
+                markers[i] = peers[laneId] + RowReady + (row / SectorRows) * Line;
+                pending |= 1U << i;
+            }
         }
-        uint32_t pending = (1U << count) - 1;
+        if (!pending) return;
         const uint64_t start = GetSystemCycle();
         while (pending) {
             const uint32_t available = committed(flags, markers, count, pending);
@@ -897,10 +925,11 @@ struct Router : Gateway {
         auto map = ub<uint32_t>(1024, Lanes * 128);
         constexpr uint32_t rowOffset = 49152;
         static_assert(rowOffset + 2 * chunkRows * H * sizeof(bfloat16_t) <= 248 * 1024);
-        auto sum = ub<float>(16384, H + 64);
+        auto flags = ub<uint32_t>(flagStart, foldTokens * TopK * 8);
+        auto sum = ub<float>(sumStart, H + 64);
         auto* acc = reinterpret_cast<__ubuf__ float*>(sum.GetPhyAddr());
-        for (uint32_t first = begin; first < end; first += 16) {
-            const uint32_t stop = first + 16 < end ? first + 16 : end;
+        for (uint32_t first = begin; first < end; first += foldTokens) {
+            const uint32_t stop = first + foldTokens < end ? first + foldTokens : end;
             const uint32_t entries = (stop - first) * TopK;
             auto* meta = base + Inputs + source * InputBytes + firstToken * TokenBytes;
             const uint32_t offset = first - firstToken;
@@ -910,8 +939,8 @@ struct Router : Gateway {
             fence<HardEvent::MTE2_S>();
             // Compact the local TopK positions once, in Golden order. The
             // offsets let each DMA bank hold as many whole tokens as fit.
-            uint16_t positions[16 * TopK];
-            uint16_t offsets[17];
+            uint16_t positions[foldTokens * TopK];
+            uint16_t offsets[foldTokens + 1];
             offsets[0] = 0;
             uint32_t needed = 0, hits = 0;
             for (uint32_t t = 0; t < stop - first; ++t) {
@@ -937,13 +966,14 @@ struct Router : Gateway {
             DataCopy(map, gm<uint32_t>(maps), DataCopyParams{Lanes, static_cast<uint16_t>(entries / 8),
                      static_cast<uint16_t>(MetadataStride / 32 - entries / 8), 0});
             fence<HardEvent::MTE2_S>();
+            probeWindow(flags, map, peers, positions, hits, entries, wave.bank());
             for (uint32_t slot = 0; slot < 2; ++slot) {
                 SetFlag<HardEvent::V_S>(slot);
                 SetFlag<HardEvent::V_MTE2>(slot);
                 SetFlag<HardEvent::MTE3_V>(slot);
             }
             uint32_t inputSlot = 0, outputSlot = 0;
-            static_assert(chunkRows >= TopK && 16 * TopK <= 256);
+            static_assert(chunkRows >= TopK && foldTokens * TopK <= 256);
             for (uint32_t start = 0; start < stop - first;) {
                 auto rows = ub<bfloat16_t>(rowOffset + inputSlot * chunkRows * H * 2, chunkRows * H);
                 auto coeff = ub<float>(12288 + inputSlot * 64, chunkRows);
@@ -953,7 +983,7 @@ struct Router : Gateway {
                 uint32_t t = start + 1;
                 while (t < stop - first && offsets[t + 1] <= baseHit + chunkRows) ++t;
                 readContributions(rows, coeff, map, weights, peers, positions + baseHit,
-                                  offsets[t] - baseHit, entries, wave.bank());
+                                  offsets[t] - baseHit, entries, wave.bank(), flags[baseHit * 8]);
                 if constexpr (TraceWords == 256) {
                     if (first == begin && !start) {
                         // Only the first bank has no previous vector work
