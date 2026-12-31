@@ -25,17 +25,20 @@ constexpr uint32_t ShortRows = 48;
 
 constexpr uint32_t FuseTailRows = 32;
 static_assert((DownPhases - 1) * SectorRows + PairRows <= 256);
-// Word 11 of the middle plan stores the FC1/FC2 traversal order. Each
-// nibble is a physical expert slot. Put spans which can run independently
-// before any tile that has to inspect the tail plan.
+// Each nibble in the order word identifies a physical expert slot.
+// Visit multi-tile experts before short ones to release the rows with
+// the most dependent return windows earlier.
 static_assert(Experts <= 11);
-struct MiddleOrder {
-    uint64_t ready = 0, deferred = 0;
-    uint32_t readyBits = 0, deferredBits = 0;
+struct ExpertOrder {
+    uint64_t hot = 0, ready = 0, deferred = 0;
+    uint32_t hotBits = 0, readyBits = 0, deferredBits = 0;
 
     EP64_INLINE void add(uint32_t expert, uint32_t rows)
     {
-        if (rows > FuseTailRows) {
+        if (rows > PairRows) {
+            hot |= uint64_t(expert) << hotBits;
+            hotBits += 4;
+        } else if (rows > FuseTailRows) {
             ready |= uint64_t(expert) << readyBits;
             readyBits += 4;
         } else {
@@ -44,7 +47,10 @@ struct MiddleOrder {
         }
     }
 
-    EP64_INLINE uint64_t packed() const { return ready | (deferred << readyBits); }
+    EP64_INLINE uint64_t packed() const
+    {
+        return hot | (ready << hotBits) | (deferred << (hotBits + readyBits));
+    }
 };
 
 struct SourceSpan {

@@ -74,11 +74,9 @@ int main(int argc, char**) {
                     }
                     total += span.count;
                 }
-                if (g + 1 == DownPhases) {
-                    MiddleOrder order;
-                    for (uint32_t e=0; e<Experts; ++e) order.add(e, hits[g][e]);
-                    ptr[Experts] = order.packed();
-                }
+                ExpertOrder order;
+                for (uint32_t e=0; e<Experts; ++e) order.add(e, hits[g][e]);
+                ptr[Experts] = order.packed();
                 assert(pairs[g] <= MaxGroupPairs);
                 wave.publish(GroupReady,g);
             }

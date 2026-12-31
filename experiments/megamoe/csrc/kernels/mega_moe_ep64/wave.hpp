@@ -111,12 +111,10 @@ struct WaveCursor {
             const bool middle = group + 1 == DownPhases;
             if (!position) {
                 wave.wait(GroupReady, group);
-                if (middle) {
-                    auto* plan = reinterpret_cast<__gm__ uint64_t*>(wave.base + WavePlans + group * 256);
-                    order = asc_load_dev(plan + Experts);
-                }
+                auto* plan = reinterpret_cast<__gm__ uint64_t*>(wave.base + WavePlans + group * 256);
+                order = asc_load_dev(plan + Experts);
             }
-            const uint32_t expert = middle ? (order >> (position * 4)) & 15U : position;
+            const uint32_t expert = (order >> (position * 4)) & 15U;
             const auto current = wave.span(group, expert);
             uint32_t rows = current.count;
             SourceSpan partner{};
