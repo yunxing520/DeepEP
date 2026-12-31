@@ -232,6 +232,7 @@ def core_events(row, cube, host_fold, states):
     waves = host_fold and len(row) == 256
     row_stream = not host_fold and bool(row[36])
     stripe_stream = row_stream and not cube and bool(row[37])
+    source_stream = stripe_stream and bool(row[44])
     interleaved = waves and not cube and bool(row[100])
     prefix = ""
 
@@ -444,13 +445,13 @@ def core_events(row, cube, host_fold, states):
         receive = 45 if waves and row[45] else 2
         if row[25]:
             until(25, 'RoCE 发送输入', 'transfer')
-            until(receive, '等待远端输入', 'wait')
+            until(receive, '完成输入提交' if source_stream else '等待远端输入', 'control' if source_stream else 'wait')
         else:
             until(receive, '跳过输入发送', 'control')
         if receive == 45:
             until(46, '等待首批输入分片', 'sync')
             until(2, '提交第二批输入', 'transfer')
-        until(26, '等待全部输入分片', 'sync')
+        until(26, '等待本核源分片与发布通知' if source_stream else '等待全部输入分片', 'wait' if source_stream else 'sync')
         if row[27]:
             until(27, '通知本机输入就绪', 'transfer')
             until(28, '完成输入通知' if stripe_stream else '等待本机输入就绪', 'control' if stripe_stream else 'wait')

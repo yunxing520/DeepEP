@@ -175,6 +175,7 @@ struct Gateway {
         if constexpr (!Replica) RoceFinishOutstanding(peer, scratch, stripe + 1);
         if constexpr (HostFold) return;
         trace.event(Return ? 33 : 25);
+        if constexpr (Replica && !Return) return;
         RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
                        epoch, peer, scratch, stripe + 1);
     }
@@ -190,23 +191,38 @@ struct Gateway {
         RoceFinishOutstanding(remote * Lanes + lane(), scratch, stripe + 1);
     }
 
-    // Only after all required RoCE stripes arrive may local peers start their GETs.
-    // The worker for source host 0 also owns QP0 on this peer.
+    // Each direct-path source has its own UDMA queue. Its owner can
+    // publish readiness while unrelated host inputs are still in flight.
     __aicore__ inline void publishInputs() const
     {
-        if constexpr (!Replica) PipeBarrier<PIPE_ALL>();
+        if constexpr (Replica) {
+            for (uint32_t source = worker; source < World; source += Vectors) {
+                const auto route = localRoute(rank, source);
+                if (route.qp != host()) {
+                    for (uint32_t stripe = 0; stripe < activeStripes(batch); ++stripe) {
+                        const auto input = transfer(false, host(), route.qp, stripe, batch, 0);
+                        RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + input.wait),
+                                       epoch, route.qp * Lanes + lane());
+                    }
+                }
+                if (route.peer != rank) signal(route, SourceReady + (route.commit - ReturnFlags));
+            }
+            trace.event(26);
+            trace.event(28);
+            return;
+        }
+        PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
         trace.event(26);
         if (worker < Lanes && worker != lane()) {
             const auto route = localRoute(rank, worker);
             signal(route, LocalFlags + lane() * Line);
             trace.event(27);
-            if constexpr (!Replica)
-                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + LocalFlags + worker * Line),
-                               epoch, route.peer);
+            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + LocalFlags + worker * Line),
+                           epoch, route.peer);
         }
         trace.event(28);
-        if constexpr (!Replica) SyncAll<true>();
+        SyncAll<true>();
     }
 
     // The same worker posts all rows and the SO commit on each QP. Empty

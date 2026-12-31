@@ -219,6 +219,10 @@ constexpr uint32_t WaveFlags = (WaveCuts + Hosts * Stripes * CutEntries * 4 + Li
 constexpr uint32_t MaxGroupPairs = (Rows / PairRows + Experts) * PairColumns;
 constexpr uint32_t HistogramReady = WaveFlags;
 constexpr uint32_t GatherReady = HistogramReady + GroupCount * Cubes * Line;
+// The direct path uses no wave histograms. A distinct generation on
+// each launch makes these lines safe to share across batch transitions.
+constexpr uint32_t SourceReady = HistogramReady;
+static_assert(SourceReady + World * Line <= GatherReady);
 constexpr uint32_t LayoutReady = GatherReady + GroupCount * Cubes * Line;
 constexpr uint32_t GroupReady = LayoutReady + GroupCount * Line;
 constexpr uint32_t PairReady = GroupReady + GroupCount * Line;

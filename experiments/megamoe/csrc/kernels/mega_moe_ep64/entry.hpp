@@ -179,19 +179,22 @@ struct Router : Gateway {
         for (uint32_t source = worker; source < World; source += Vectors) {
             const auto route = localRoute(rank, source);
             if (Replica && route.peer != rank)
-                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + LocalFlags + source % Lanes * Line),
+                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + SourceReady + source * Line),
                                epoch, route.peer);
+            if (Replica && peerBase(route.peer)) continue;
             fetch(route, route.metadata, route.input + batch * (TokenBytes - RouteBytes), batch * RouteBytes);
         }
         for (uint32_t source = worker; source < World; source += Vectors) {
             const auto route = localRoute(rank, source);
             fence<HardEvent::S_MTE2>();
             trace.event(39 + 2 * (source / Vectors));
-            drain(route);
-            trace.event(40 + 2 * (source / Vectors));
-            DataCopy(ids, gm<uint32_t>(base + route.metadata), batch * TopK);
-            DataCopy(weights, gm<float>(base + route.metadata + batch * TopK * 4), batch * TopK);
+            auto* peer = Replica ? peerBase(route.peer) : nullptr;
+            if (!peer) drain(route);
+            auto* metadata = peer ? peer + route.input + batch * PayloadBytes : base + route.metadata;
+            DataCopy(ids, gm<uint32_t>(metadata), batch * TopK);
+            DataCopy(weights, gm<float>(metadata + batch * TopK * 4), batch * TopK);
             fence<HardEvent::MTE2_S>();
+            trace.event(40 + 2 * (source / Vectors));
             begin[source / Vectors] = used;
             for (uint32_t i = 0; i < 16; ++i) hist.SetValue(i, 0);
             if constexpr (Replica) {
@@ -1304,6 +1307,7 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             trace.event(22);
             trace.event(23);
             trace.event(37);
+            trace.event(44);
         }
     }
     Router router{{base, rank, batch, epoch, static_cast<uint32_t>(GetBlockIdx()), trace}};
