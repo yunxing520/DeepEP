@@ -647,6 +647,7 @@ struct Router : Gateway {
         if (second) wave.wait(LayoutReady, wave.bank());
         uint32_t cursor = second ? wave.span(group - 1, Experts - 1).end() : 0;
         uint32_t pair = 0, spare = SpareRows;
+        MiddleOrder order;
         for (uint32_t e = 0; e < Experts; ++e) {
             const uint32_t count = prefixes.GetValue(e * 2);
             const auto prev = second ? wave.span(group - 1, e) : SourceSpan{};
@@ -654,10 +655,14 @@ struct Router : Gateway {
                                         wave.independent() ? FuseTailRows : ShortRows);
             hist.SetValue(e, count);
             hist.SetValue(16 + e, span.row + prefixes.GetValue(e * 2 + 1));
-            if (id == 0) plan.SetValue(e, span.packed());
+            if (id == 0) {
+                plan.SetValue(e, span.packed());
+                if (group == 2) order.add(e, count);
+            }
         }
         if (cursor > WaveRows || pair > MaxGroupPairs) trap();
         if (id == 0) {
+            plan.SetValue(Experts, order.packed());
             fence<HardEvent::S_MTE3>();
             DataCopy(gm<uint64_t>(base + WavePlans + group * 256), plan, 12);
             DataCopy(gm<uint32_t>(base + WaveCounts + group * 64), hist, 16);

@@ -62,17 +62,35 @@ int main(int argc, char**) {
             std::array<uint32_t, 2> pairs{};
             for (uint32_t part = 0; part < 2; ++part) {
                 const auto g = w * 2 + part;
+                MiddleOrder order;
+                auto* ptr = reinterpret_cast<uint64_t*>(memory + WavePlans + g * 256);
                 for (uint32_t e = 0; e < Experts; ++e) {
                     auto prev = part ? wave.span(g-1,e) : SourceSpan{};
                     auto span = placeSpan(row, pairs[part], spare, hits[g][e], part, prev,
                                           wave.independent() ? FuseTailRows : ShortRows);
-                    auto* ptr = reinterpret_cast<uint64_t*>(memory + WavePlans + g * 256);
                     ptr[e] = span.packed();
+                    order.add(e, span.count);
                     for (uint32_t i = span.row; i < span.row + span.count; ++i) {
                         assert(i < WaveRows && owner[i] == -1);
                         owner[i] = e;
                     }
                     total += span.count;
+                }
+                ptr[Experts] = order.packed();
+                // Hold back G3 and consume every independent middle FC1
+                // job. Reaching wave.wait(GroupReady, 3) here would hang.
+                if (g == 2 && DownPhases == 3) {
+                    wave.publish(GroupReady, 2);
+                    WaveCursor<true, PairRows> available{{memory, epoch, 1}};
+                    uint32_t job = 0;
+                    for (uint32_t e = 0; e < Experts; ++e) {
+                        if (hits[g][e] <= FuseTailRows) continue;
+                        auto tiles = (hits[g][e] + PairRows - 1) / PairRows;
+                        for (uint32_t i = 0; i < tiles * PairColumns; ++i) {
+                            ProjectionJob t;
+                            assert(available.next(job++, t) && t.expert == e);
+                        }
+                    }
                 }
                 assert(pairs[part] <= MaxGroupPairs);
                 wave.publish(GroupReady,g);

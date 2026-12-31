@@ -95,7 +95,8 @@ static_assert(!HostFold || (Rows / 256 + 2 * Experts) * (H / Rotation) <= 32 * C
 template<bool First, uint32_t TileRows>
 struct WaveCursor {
     Wave wave;
-    uint32_t part = 0, expert = 0, begin = 0, pair = 0;
+    uint32_t part = 0, position = 0, begin = 0, pair = 0;
+    uint64_t order = 0;
 
     uint32_t otherPair = InvalidSlot;
     bool shortConsumed = false;
@@ -107,7 +108,15 @@ struct WaveCursor {
         const bool single = wave.independent();
         while (part < (single ? 1U : 2U)) {
             const uint32_t group = single ? wave.index + 1 : 2 * wave.index + part;
-            if (!expert) wave.wait(GroupReady, group);
+            const bool middle = single && group == 2;
+            if (!position) {
+                wave.wait(GroupReady, group);
+                if (middle) {
+                    auto* plan = reinterpret_cast<__gm__ uint64_t*>(wave.base + WavePlans + group * 256);
+                    order = asc_load_dev(plan + Experts);
+                }
+            }
+            const uint32_t expert = middle ? (order >> (position * 4)) & 15U : position;
             const auto current = wave.span(group, expert);
             uint32_t rows = current.count;
             SourceSpan partner{};
@@ -187,8 +196,8 @@ struct WaveCursor {
             }
             shortConsumed = false;
             begin += jobs;
-            if (++expert == Experts) {
-                expert = 0;
+            if (++position == Experts) {
+                position = 0;
                 ++part;
             }
         }

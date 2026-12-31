@@ -23,6 +23,28 @@ EP64_INLINE constexpr uint32_t alignRows(uint32_t count, uint32_t unit)
 
 constexpr uint32_t ShortRows = 48;
 
+// Word 11 of the middle plan stores the FC1/FC2 traversal order. Each
+// nibble is a physical expert slot. Put spans which can run independently
+// before any tile that has to inspect the tail plan.
+static_assert(Experts <= 11);
+struct MiddleOrder {
+    uint64_t ready = 0, deferred = 0;
+    uint32_t readyBits = 0, deferredBits = 0;
+
+    EP64_INLINE void add(uint32_t expert, uint32_t rows)
+    {
+        if (rows > FuseTailRows) {
+            ready |= uint64_t(expert) << readyBits;
+            readyBits += 4;
+        } else {
+            deferred |= uint64_t(expert) << deferredBits;
+            deferredBits += 4;
+        }
+    }
+
+    EP64_INLINE uint64_t packed() const { return ready | (deferred << readyBits); }
+};
+
 struct SourceSpan {
     uint32_t row, count, firstPair, capacity;
 
