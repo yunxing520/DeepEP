@@ -1360,15 +1360,17 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.sendInput(true);
             router.planSource(1);
             router.announceMaps(0);
-            // Keep two groups of GETs in front of the return pipeline.
+            // Keep one input group ahead of combine. Non-owners can
+            // start the next GET as soon as their previous fold is
+            // visible, while QP owners drain the committed windows.
             for (uint32_t group = 2; group <= DownPhases; ++group) {
-                if (group != 3 || router.worker / 2 >= FirstOwners) {
-                    router.gatherSource(group);
-                    router.planSource(group);
-                }
                 if (group > 2) {
                     uint32_t ready = 0;
                     router.foldSource(group - 2, ready);
+                }
+                if (group != 3 || router.worker / 2 >= FirstOwners) {
+                    router.gatherSource(group);
+                    router.planSource(group);
                 }
             }
         }
