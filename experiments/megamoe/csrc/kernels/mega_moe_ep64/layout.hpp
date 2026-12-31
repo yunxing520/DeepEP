@@ -233,7 +233,9 @@ constexpr uint32_t WindowFlags = StripeReady + Hosts * Stripes * Line;
 // last column collects them and commits the M16 sectors to peer readers.
 constexpr uint32_t DownColumns = H / Rotation;
 constexpr uint32_t ColumnGroup = 4;
-constexpr uint32_t PairGroup = 6;
+// For wave scheduling, a column producer need not wait for another
+// column. Only the FC2 tile which consumes all six checks their credits.
+constexpr uint32_t PairGroup = HostFold ? 1 : 6;
 static_assert(DownColumns % ColumnGroup == 0 && PairColumns % PairGroup == 0);
 constexpr uint32_t ColumnSlots = Cubes * 32;
 constexpr uint32_t ColumnReady = WindowFlags + ReturnWindows * Hosts * Stripes * Line;
