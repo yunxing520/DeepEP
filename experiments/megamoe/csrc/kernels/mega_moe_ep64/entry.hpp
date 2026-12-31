@@ -1004,7 +1004,7 @@ struct Router : Gateway {
                 }
                 // A source can reuse its inputs after the final commit.
                 // Cover readers with zero hits on this stripe as well.
-                if (last && stripe + 1 == group * Stripes / DownPhases)
+                if (last && stripe + 1 == stripeCut(group))
                     for (uint32_t i = 0; i < Lanes; ++i)
                         wave.wait(MapReady, phase * Lanes + i);
                 if (!window) trace.waveEvent(phase, 16);

@@ -109,11 +109,18 @@ struct Segment {
     uint32_t first, count;
 };
 
+EP64_INLINE constexpr uint32_t stripeCut(uint32_t group)
+{
+    if (!group) return 0;
+    if (group == DownPhases) return Stripes;
+    return FirstStripes + (group - 1) * InnerStripes / (DownPhases - 2);
+}
+
 EP64_INLINE constexpr Segment segmentFor(uint32_t group)
 {
     if (group == 0) return {0, Stripes};
-    const uint32_t first = (group - 1) * Stripes / DownPhases;
-    const uint32_t end = group * Stripes / DownPhases;
+    const uint32_t first = stripeCut(group - 1);
+    const uint32_t end = stripeCut(group);
     return {first * RemoteHosts, (end - first) * RemoteHosts};
 }
 
@@ -146,7 +153,9 @@ EP64_INLINE constexpr uint32_t gatherStripes(uint32_t group)
 
 // Leave the first return queues free while the other odd AIVs read G3.
 // The input and output QPs for a stripe stay on their original owner.
-constexpr uint32_t FirstOwners = FirstStripes * RemoteHosts;
+constexpr uint32_t ThirdEntries = gatherStripes(3) * Lanes * MaxStripeTokens * TopK;
+constexpr uint32_t ReaderBudget = Cubes - (ThirdEntries + MaxSlots - 1) / MaxSlots;
+constexpr uint32_t FirstOwners = FirstStripes * RemoteHosts < ReaderBudget ? FirstStripes * RemoteHosts : ReaderBudget;
 constexpr uint32_t ThirdReaders = Cubes - FirstOwners;
 static_assert(ThirdReaders >= Lanes && segmentFor(3).first >= FirstOwners);
 static_assert(gatherStripes(3) * Lanes * MaxStripeTokens * TopK <= ThirdReaders * MaxSlots);

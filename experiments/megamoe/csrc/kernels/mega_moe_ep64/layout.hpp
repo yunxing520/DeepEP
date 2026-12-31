@@ -14,13 +14,24 @@ constexpr uint32_t RemoteHosts = Hosts - 1;
 constexpr uint32_t DownPhases = DEEPEP_EP64_WAVES;
 static_assert(3 <= DownPhases && DownPhases <= Stripes);
 constexpr uint32_t GroupCount = DownPhases + 1;
-constexpr uint32_t FirstStripes = Stripes / DownPhases;
+#ifndef DEEPEP_EP64_FIRST_STRIPES
+#define DEEPEP_EP64_FIRST_STRIPES (Stripes / DownPhases)
+#endif
+#ifndef DEEPEP_EP64_LAST_STRIPES
+#define DEEPEP_EP64_LAST_STRIPES ((Stripes + DownPhases - 1) / DownPhases)
+#endif
+constexpr uint32_t FirstStripes = DEEPEP_EP64_FIRST_STRIPES, LastStripes = DEEPEP_EP64_LAST_STRIPES;
 constexpr uint32_t LaunchStripes = 2, InputQueues = Stripes;
 constexpr uint32_t FirstSubmit = 5;
 constexpr uint32_t LocalFirst = 6;
 constexpr uint32_t MaxGatherStripes = 14;
 static_assert(LocalFirst + 2 == Stripes);
-static_assert(RemoteHosts * ((Stripes + DownPhases - 1) / DownPhases) + 1 <= MaxGatherStripes);
+static_assert(FirstStripes && LastStripes && FirstStripes <= FirstSubmit);
+static_assert(FirstStripes + LastStripes + DownPhases - 2 <= Stripes);
+constexpr uint32_t InnerStripes = Stripes - FirstStripes - LastStripes;
+static_assert(FirstStripes * RemoteHosts <= MaxGatherStripes);
+static_assert(LastStripes * RemoteHosts + 1 <= MaxGatherStripes);
+static_assert(((InnerStripes + DownPhases - 3) / (DownPhases - 2)) * RemoteHosts + 1 <= MaxGatherStripes);
 // UDMA queues 0..2 serve gather workers. Queue 3 carries control traffic.
 constexpr uint32_t DirectGroups = 0;
 static_assert(Cubes <= 2 * Lanes && RemoteHosts * Stripes <= Cubes);

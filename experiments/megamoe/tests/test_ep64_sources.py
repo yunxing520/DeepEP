@@ -9,7 +9,7 @@ import pytest
 from deep_ep_experimental.megamoe.ep64_routes import make_routes
 
 
-@pytest.fixture(scope="module", params=range(3, 9))
+@pytest.fixture(scope="module", params=[(n, 0, 0) for n in range(3, 9)] + [(3, 1, 4), (3, 3, 2), (4, 1, 3)])
 def planner(tmp_path_factory, request):
     compiler = shutil.which("g++")
     if not compiler:
@@ -224,7 +224,11 @@ int main(int argc, char**) {
     }
 }
 """
-    subprocess.run([compiler, "-std=c++17", "-O2", f"-DDEEPEP_EP64_WAVES={request.param}",
+    waves, first, last = request.param
+    flags = [f"-DDEEPEP_EP64_WAVES={waves}"]
+    if first:
+        flags.extend([f"-DDEEPEP_EP64_FIRST_STRIPES={first}", f"-DDEEPEP_EP64_LAST_STRIPES={last}"])
+    subprocess.run([compiler, "-std=c++17", "-O2", *flags,
                     "-I", str(Path(__file__).parents[1] / "csrc"),
                     "-x", "c++", "-", "-o", binary], input=code, text=True, check=True)
     return binary
