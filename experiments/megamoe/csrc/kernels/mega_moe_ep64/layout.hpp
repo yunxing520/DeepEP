@@ -50,6 +50,10 @@ constexpr bool HostFold = false;
 #endif
 constexpr uint32_t Experts = Replica ? 11 : 10;
 constexpr uint32_t MaxBatch = 512, MaxSlots = MaxBatch * TopK;
+// Each final-fold reader needs at least one token. The same minimum
+// also gives the six input packers per stripe nonempty work.
+constexpr uint32_t MinFoldBatch = Vectors;
+static_assert(Vectors % Stripes == 0);
 constexpr uint32_t MaxStripeTokens = MaxBatch / Stripes;
 constexpr uint32_t ReturnRows = 16;
 constexpr uint32_t ReturnWindows = MaxStripeTokens / ReturnRows;
@@ -85,9 +89,10 @@ __aicore__
 #endif
 constexpr uint32_t activeStripes(uint32_t batch)
 {
-    if (!Replica || batch > 60) return Stripes;
-    if (batch <= 4) return 1;
-    return batch <= 10 ? 2 : 4;
+    if (!Replica || HostFold) return Stripes;
+    constexpr uint32_t targetBytes = 16 * 1024;
+    const uint32_t queues = (batch * TokenBytes + targetBytes - 1) / targetBytes;
+    return queues < Stripes ? queues : Stripes;
 }
 
 #ifdef __NPU_DEVICE__
@@ -262,10 +267,17 @@ __aicore__
 #endif
 constexpr uint32_t stripeBegin(uint32_t batch, uint32_t stripe)
 {
-    return stripe * (batch / Stripes);
+    return stripe * batch / Stripes;
 }
 
-static_assert((448 / Stripes * TokenBytes) % Line == 0);
+#ifdef __NPU_DEVICE__
+__aicore__
+#endif
+constexpr uint32_t stripeWidth(uint32_t batch, uint32_t stripe)
+{
+    return stripeBegin(batch, stripe + 1) - stripeBegin(batch, stripe);
+}
+
 static_assert((MaxStripeTokens * TokenBytes) % Line == 0);
 
 struct Transfer {
@@ -283,8 +295,7 @@ constexpr Transfer transfer(bool returning, uint32_t host, uint32_t remote, uint
     const uint32_t group = activeStripes(batch) * Line;
     // Host-fold commits refer to complete token stripes. Rounding each
     // transfer up to a line would skip the start of the next stripe.
-    const uint32_t inputChunk = HostFold ? batch / Stripes * TokenBytes
-                                         : (batch * TokenBytes + group - 1) / group * Line;
+    const uint32_t inputChunk = (batch * TokenBytes + group - 1) / group * Line;
     if (HostFold && returning) {
         const uint32_t first = stripeBegin(batch, stripe) + packetStart;
         const uint32_t flags = WindowFlags + (window * Hosts * Stripes + stripe) * Line;
@@ -292,8 +303,10 @@ constexpr Transfer transfer(bool returning, uint32_t host, uint32_t remote, uint
                 HostInbox + (host * MaxBatch + first) * PacketBytes, packets * PacketBytes,
                 flags + host * Stripes * Line, flags + remote * Stripes * Line};
     }
-    const uint32_t offset = returning ? stripe * stripeTokens(batch) * TopK * PacketBytes : stripe * inputChunk;
-    const uint32_t bytes = returning ? packets * PacketBytes : inputChunk;
+    const uint32_t inputOffset = HostFold ? stripeBegin(batch, stripe) * TokenBytes : stripe * inputChunk;
+    const uint32_t inputSize = HostFold ? stripeWidth(batch, stripe) * TokenBytes : inputChunk;
+    const uint32_t offset = returning ? stripe * stripeTokens(batch) * TopK * PacketBytes : inputOffset;
+    const uint32_t bytes = returning ? packets * PacketBytes : inputSize;
     const uint32_t src = returning ? Returned + remote * PartialBytes : Inputs + host * InputBytes;
     const uint32_t dst = returning ? Inbox + host * PartialBytes : src;
     const uint32_t flags = NetworkFlags + (returning * Hosts * Stripes + stripe) * Line;

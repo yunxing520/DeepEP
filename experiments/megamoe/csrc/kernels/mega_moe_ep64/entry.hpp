@@ -526,7 +526,9 @@ struct Router : Gateway {
     {
         const uint32_t id = worker / 2;
         const auto segment = segmentFor(group);
-        const uint32_t width = batch / Stripes;
+        // Use a uniform virtual pitch to assign pieces without a prefix
+        // scan. Only the actual rows enter the local ID list and DMA map.
+        const uint32_t width = (batch + Stripes - 1) / Stripes;
         const Wave wave{base, epoch, phaseFor(group)};
         const uint32_t stripes = gatherStripes(group);
         const uint32_t total = stripes * Lanes * width;
@@ -581,11 +583,14 @@ struct Router : Gateway {
             const uint32_t source = sourceHost(host(), slice.peer);
             const uint32_t t = start % width;
             const uint32_t left = first + length - start;
-            const uint32_t rows = width - t < left ? width - t : left;
+            const uint32_t actual = stripeWidth(batch, slice.stripe);
+            const uint32_t rows = actual - t < left ? actual - t : left;
+            start += width - t < left ? width - t : left;
+            if (!rows) continue;
             auto* ptr = peerBase(peer);
             const uint32_t token = stripeBegin(batch, slice.stripe);
             auto* input = ptr + Inputs + source * InputBytes + token * TokenBytes;
-            auto* payload = input + width * RouteBytes + t * PayloadBytes;
+            auto* payload = input + actual * RouteBytes + t * PayloadBytes;
             lanes[segments] = peer % Lanes;
             inputs[segments] = direct ? static_cast<uint64_t>(payload - ptr) : reinterpret_cast<uint64_t>(payload);
             maps[segments] = reinterpret_cast<uint64_t>(ptr + WaveMap +
@@ -594,8 +599,8 @@ struct Router : Gateway {
             const uint32_t marker = slice.peer ? transfer(false, host(), source, slice.stripe, batch, 0).wait
                                                : PackReady + (MetadataPackers + slice.stripe) * Line;
             markers[segments] = reinterpret_cast<uint64_t>(ptr + marker);
-            start += rows;
-            spans[++segments] = start - first;
+            spans[segments + 1] = spans[segments] + rows;
+            ++segments;
         }
         {
             uint32_t pending = (1U << segments) - 1;
@@ -617,7 +622,8 @@ struct Router : Gateway {
         trace.event(detail + 2);
         asc_vf_call<compactRoutes>(reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),
                                    reinterpret_cast<__ubuf__ int32_t*>(hits.GetPhyAddr()),
-                                   reinterpret_cast<__ubuf__ int32_t*>(size.GetPhyAddr()), length * TopK, rank * Experts);
+                                   reinterpret_cast<__ubuf__ int32_t*>(size.GetPhyAddr()), spans[segments] * TopK,
+                                   rank * Experts);
         fence<HardEvent::V_S>();
         for (uint32_t i = 0; i < 16; ++i) hist.SetValue(i, 0);
         const uint32_t n = size.GetValue(0);
@@ -749,7 +755,7 @@ struct Router : Gateway {
         if (worker / 2 != (group ? task.slice.owner() : task.slice.stripe)) return;
         const auto source = sourceHost(host(), task.slice.peer);
         const auto first = stripeBegin(batch, task.slice.stripe);
-        const auto width = batch / Stripes;
+        const auto width = stripeWidth(batch, task.slice.stripe);
         // Give each stripe its own aligned slot table, including when the
         // actual number of tokens is not a multiple of eight (e.g. BS456).
         const uint32_t address = (source * MaxBatch + task.slice.stripe * MaxStripeTokens) * 4;
@@ -850,7 +856,7 @@ struct Router : Gateway {
         const auto stripe = task.slice.stripe;
         const auto part = task.part;
         const auto firstToken = stripeBegin(batch, stripe);
-        const auto width = batch / Stripes;
+        const auto width = stripeWidth(batch, stripe);
         const uint32_t source = sourceHost(host(), task.slice.peer);
         const auto slot = task.slice.slot();
         const Wave wave{base, epoch, phaseFor(group ? group : localGroup(stripe))};

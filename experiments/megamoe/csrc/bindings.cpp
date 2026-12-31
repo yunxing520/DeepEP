@@ -36,11 +36,11 @@ void Ep64Forward(uint64_t address, uint64_t capacity, uint32_t epoch, float clam
         pointers[index] = t.data_ptr();
     };
     const auto batch = tensors[0].size(0);
-    const bool original_batch = batch == 4 || batch == 10 || batch == 60 || batch == 448 || batch == 512;
-    const bool sweep_batch = batch > 0 && batch <= MegaMoeImpl::EP64::MaxBatch &&
-                             (batch <= 16 || batch % MegaMoeImpl::EP64::Stripes == 0);
-    TORCH_CHECK(original_batch || (slots == 11 && sweep_batch),
-                "EP64 supports BS4/10/60/448/512, plus BS1-16 and multiples of 8 to 512 for 10+1");
+    TORCH_CHECK(batch > 0 && batch <= MegaMoeImpl::EP64::MaxBatch, "EP64 expects 1 to 512 tokens per rank");
+    if (slots == 10) {
+        TORCH_CHECK(batch == 4 || batch == 10 || batch == 60 || batch == 448 || batch == 512,
+                    "The original ten-slot layout supports BS4/10/60/448/512");
+    }
     check(0, at::kByte, {batch, MegaMoeImpl::EP64::CodeBytes});
     check(1, at::kByte, {batch, MegaMoeImpl::EP64::ScaleBytes});
     check(2, at::kInt, {batch, 8});
@@ -67,13 +67,15 @@ void Ep64Forward(uint64_t address, uint64_t capacity, uint32_t epoch, float clam
                     "EP64 MXFP4 requires 28 AIC / 56 AIV and 248 KiB UB");
     }
     launch_ep64_jit(stream.stream(), reinterpret_cast<void*>(address), pointers, aclshmem_my_pe(),
-                    batch, epoch, clamp, shmemx_get_ffts_config(), slots == 11, trace, words, host_fold && batch >= 448);
+                    batch, epoch, clamp, shmemx_get_ffts_config(), slots == 11, trace, words,
+                    host_fold && batch >= MegaMoeImpl::EP64::MinFoldBatch);
 }
 }  // namespace
 
 PYBIND11_MODULE(_C, module)
 {
     using deepep::megamoe::Plan;
+    module.attr("ep64_min_fold_batch") = MegaMoeImpl::EP64::MinFoldBatch;
     module.attr("ep64_workspace_bytes") = MegaMoeImpl::EP64::WorkspaceBytes;
     module.attr("ep64_replica_workspace_bytes") = MegaMoeImpl::EP64::ReplicaWorkspaceBytes;
     module.def("_ep64_mxfp4_forward", &Ep64Forward, py::arg("address"), py::arg("capacity"), py::arg("epoch"),

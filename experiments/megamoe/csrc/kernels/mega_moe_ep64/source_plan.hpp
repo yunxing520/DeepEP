@@ -77,10 +77,9 @@ EP64_INLINE SourceSpan placeSpan(uint32_t& cursor, uint32_t& pair, uint32_t& spa
         if (count && count <= ShortRows) extra = PairRows - capacity;
         else if (count && count <= PairRows) extra = 256 - capacity;
         else if (count) {
-            // Allow five additional M16 blocks of inter-host skew, up
-            // to the mean per-rank contribution of one BS448 host.
+            // Reserve at most one host's share of the supported row budget.
             constexpr uint32_t margin = 5 * 16;
-            constexpr uint32_t limit = 448 * TopK / Hosts;
+            constexpr uint32_t limit = MaxSlots / Hosts;
             extra = capacity + margin < limit ? capacity + margin : limit;
         }
         if (extra > spare) extra = spare;

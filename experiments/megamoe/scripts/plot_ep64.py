@@ -416,17 +416,21 @@ def core_events(row, cube, host_fold, states):
     return result
 
 
+def stripe_tokens(batch, stripe):
+    return (stripe + 1) * batch // 8 - stripe * batch // 8
+
+
 def sliced_transfers(stamps, times, rank):
     """Join sender and receiver by absolute peer and QP, without comparing device clocks."""
     host, lane = divmod(rank, 16)
     transfers = []
     rows = int(stamps[0, 98])
-    stripe_width = int(stamps[0, 99]) // 8
-    windows = (stripe_width + rows - 1) // rows if rows else 1
+    batch = int(stamps[0, 99])
     positions = [0] * 4
     for owner in range(24):
         worker = 2 * owner + 1
         stripe, peer = divmod(owner, 3)
+        windows = (stripe_tokens(batch, stripe) + rows - 1) // rows if rows else 1
         dest = (host + peer + 1) % 4
         source_rank = dest * 16 + lane
         row = times[worker]
@@ -469,18 +473,21 @@ def observed_returns(stamps, times):
     rows = int(stamps[0, 98])
     if not rows:
         return times[:56, 239:242].reshape(7, 8, 1, 3).min(0).astype(int).tolist()
-    width = int(stamps[0, 99]) // 8
-    observed = np.full((8, (width + rows - 1) // rows, 3), np.inf)
-    for reader in range(7):
-        first = (reader * width // 7) // rows
-        last = ((reader + 1) * width // 7 - 1) // rows
-        for window in range(first, last + 1):
-            index = 243 + 3 * (window - first)
-            stamps_ns = times[reader * 8:(reader + 1) * 8, index:index + 3]
-            observed[:, window] = np.minimum(stamps_ns, observed[:, window])
-    if not np.isfinite(observed).all() or (observed <= 0).any():
-        raise ValueError('Missing ordered return commit')
-    return observed.astype(int).tolist()
+    arrivals = []
+    for stripe in range(8):
+        width = stripe_tokens(int(stamps[0, 99]), stripe)
+        observed = np.full(((width + rows - 1) // rows, 3), np.inf)
+        for reader in range(7):
+            first = (reader * width // 7) // rows
+            last = ((reader + 1) * width // 7 - 1) // rows
+            for window in range(first, last + 1):
+                index = 243 + 3 * (window - first)
+                stamps_ns = times[reader * 8 + stripe, index:index + 3]
+                observed[window] = np.minimum(stamps_ns, observed[window])
+        if not np.isfinite(observed).all() or (observed <= 0).any():
+            raise ValueError('Missing ordered return commit')
+        arrivals.append(observed.astype(int).tolist())
+    return arrivals
 
 
 def transfer_progress(transfers, arrivals):
@@ -647,12 +654,13 @@ def main():
     args = parser.parse_args()
     report, timelines = {}, {}
     manifest = args.results / 'manifest.json'
-    host_fold = manifest.exists() and json.loads(manifest.read_text()).get('host_fold', False)
+    config = json.loads(manifest.read_text()) if manifest.exists() else {}
+    host_fold = config.get('host_fold', False)
     with PdfPages(args.results / 'stages.pdf') as pdf:
         cases = args.results.glob('*/diagnostics.json')
         for case in sorted(cases, key=lambda p: (int(p.parent.name.split('_')[-1]), p.parent.name)):
             labels = LABELS.copy()
-            use_host = host_fold and int(case.parent.name.split('_')[-1]) >= 448
+            use_host = host_fold and int(case.parent.name.split('_')[-1]) >= config.get('min_fold_batch', 448)
             if use_host:
                 labels[8:10] = ['Host exchange', 'Host fold']
             report[case.parent.name] = draw(case.parent, pdf, timelines, labels, use_host)

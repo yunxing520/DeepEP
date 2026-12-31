@@ -232,7 +232,8 @@ int main(int argc, char**) {
     return binary
 
 
-@pytest.mark.parametrize("bs", range(448, 513, 8))
+@pytest.mark.parametrize("bs", [56, 57, 63, 64, 65, 127, 128, 129, 194, 259, 332, 397, 446, 447, 511,
+                                *range(448, 513, 8)])
 @pytest.mark.parametrize("routing", ["balanced", "p99"])
 def test_source_schedule(planner, bs, routing):
     ids, _ = make_routes(bs, routing, 20261201)
@@ -241,14 +242,14 @@ def test_source_schedule(planner, bs, routing):
     np.testing.assert_array_equal(np.sort(slices[:, 1] * 8 + slices[:, 2]), np.arange(32))
     # Reconstruct the gateway's (source rank, token, TopK position) mapping
     # in gather order, independently of the FC1/FC2 tiler.
-    tokens = np.arange(bs).reshape(8, -1)
+    tokens = [np.arange(s * bs // 8, (s + 1) * bs // 8) for s in range(8)]
     sources = np.arange(64).reshape(4, 16)
     counts = np.empty((64, 4, 11), dtype=int)
     for host in range(4):
         for group in range(4):
             selected = slices[slices[:, 0] == group]
-            src = sources[(selected[:, 1] + host) % 4].T
-            rows = ids[src[:, :, None], tokens[selected[:, 2]]]
+            rows = np.concatenate([ids[sources[(peer + host) % 4]][:, tokens[stripe]]
+                                   for _, peer, stripe in selected], axis=1)
             histogram = np.bincount(rows.ravel(), minlength=704).reshape(64, 11)
             counts[sources[host], group] = histogram[sources[host]]
     expected_counts = np.bincount(ids.ravel(), minlength=704).reshape(64, 11)

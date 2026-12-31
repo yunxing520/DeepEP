@@ -292,7 +292,7 @@ struct Gateway {
             // Six packers per QP, plus one for its ID and weight arrays.
             constexpr uint32_t packers = Vectors / Stripes - 1;
             const uint32_t stripe = worker % Stripes, part = worker / Stripes;
-            const uint32_t width = batch / Stripes;
+            const uint32_t width = stripeWidth(batch, stripe);
             const uint32_t token = stripeBegin(batch, stripe);
             auto* slice = packet + token * TokenBytes;
             if (part == packers) {

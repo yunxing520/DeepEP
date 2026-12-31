@@ -49,6 +49,7 @@ def run(args, group):
     op = EP64MXFP4(group, weights, redundant_experts=1)
     if rank == 0:
         manifest['host_fold'] = op.host_fold
+        manifest['min_fold_batch'] = op.min_fold_batch
         (args.output / 'manifest.json').write_text(json.dumps(manifest, indent=2))
     timer = None
     if args.cache_library:
