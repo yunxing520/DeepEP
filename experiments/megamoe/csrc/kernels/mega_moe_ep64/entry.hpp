@@ -1287,7 +1287,6 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.planSource(1);
             router.announceMaps(0);
             // Keep two groups of GETs in front of the return pipeline.
-            // Only the final return needs assistance from even vector cores.
             for (uint32_t group = 2; group <= DownPhases; ++group) {
                 router.gatherSource(group);
                 router.planSource(group);
@@ -1296,10 +1295,9 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
                     router.foldSource(group - 2, ready);
                 }
             }
-            uint32_t ready = 0;
-            router.foldSource(DownPhases - 1, ready);
         }
-        uint32_t lastReady = 0, localReady = 0;
+        uint32_t previousReady = 0, lastReady = 0, localReady = 0;
+        router.foldSource(DownPhases - 1, previousReady);
         router.foldSource(DownPhases, lastReady);
         router.foldSource(0, localReady);
         trace.mark(3);

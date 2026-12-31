@@ -100,7 +100,7 @@ EP64_INLINE constexpr uint32_t phaseFor(uint32_t group)
 
 EP64_INLINE constexpr bool oddFoldOnly(uint32_t group)
 {
-    return group && group < DownPhases;
+    return group && group + 1 < DownPhases;
 }
 
 // Segment 0 covers local input. The remote segments cover the same
@@ -168,6 +168,10 @@ EP64_INLINE constexpr FoldTask foldTask(uint32_t worker, uint32_t group)
     const auto part = relative / segment.count;
     const auto slice = group ? remoteSlice(segment.first + pos) : Slice{0, pos};
     if (oddFoldOnly(group)) return {slice, part, pairs};
+    // The first half can post its windows while the even AIVs are
+    // still running SwiGLU. They join for the second half of the stripe.
+    if (group + 1 == DownPhases)
+        return {slice, part + (worker & 1 ? 0 : pairs), 2 * pairs};
     return {slice, part * 2 + ((worker & 1) ^ (group != 0)), pairs * 2};
 }
 
