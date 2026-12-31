@@ -130,6 +130,11 @@ EP64_INLINE constexpr uint32_t tileStart(uint32_t rows, uint32_t parts, uint32_t
     return index == parts ? rows : ((rows + 15) / 16 * index / parts) * 16;
 }
 
+EP64_INLINE constexpr uint32_t tileContaining(uint32_t rows, uint32_t parts, uint32_t offset)
+{
+    return ((offset / 16 + 1) * parts - 1) / ((rows + 15) / 16);
+}
+
 EP64_INLINE constexpr uint32_t phaseFor(uint32_t group)
 {
     return group ? group - 1 : 0;

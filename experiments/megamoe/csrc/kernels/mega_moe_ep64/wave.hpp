@@ -92,9 +92,8 @@ struct Wave {
         if (tile.row >= span.row + span.count || tile.row + tile.count <= span.row) return;
         const auto parts = (span.count + PairRows - 1) / PairRows;
         // Start at the tile containing the first requested M16 block.
-        const auto skip = tile.row > span.row ? (tile.row - span.row) / 16 : 0U;
-        const auto blocks = (span.count + 15) / 16;
-        const auto first = ((skip + 1) * parts - 1) / blocks;
+        const auto offset = tile.row > span.row ? tile.row - span.row : 0U;
+        const auto first = tileContaining(span.count, parts, offset);
         for (uint32_t p = first; p < parts; ++p) {
             if (span.row + tileStart(span.count, parts, p) >= tile.row + tile.count) break;
             const auto pair = pairIndex(group, span.firstPair + p * PairColumns);
@@ -196,7 +195,16 @@ struct WaveCursor {
             const auto parts = (rows + TileRows - 1) / TileRows;
             const auto jobs = parts * columns;
             if (local < jobs) {
-                const auto block = local / columns;
+                auto block = local / columns;
+                if constexpr (!First) {
+                    // Local rows and the first remote stripe share one FC2
+                    // tile sequence. Issue the first tile containing a
+                    // remote contribution before the local-only prefix.
+                    if (!group && join && parts > 1) {
+                        block += tileContaining(rows, parts, partner.row - current.row);
+                        if (block >= parts) block -= parts;
+                    }
+                }
                 const auto start = tileStart(rows, parts, block);
                 const auto stop = tileStart(rows, parts, block + 1);
                 tile = {expert, selected.row + start, stop - start, job % columns * Rotation};
