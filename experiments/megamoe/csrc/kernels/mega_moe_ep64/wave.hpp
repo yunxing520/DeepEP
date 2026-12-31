@@ -50,6 +50,25 @@ struct Wave {
         }
     }
 
+    // A group of four consecutive readers releases one completion line.
+    // The last group may be partial when some AIVs own early return QPs.
+    static constexpr uint32_t ReaderGroup = 4;
+    __aicore__ inline void publishReader(uint32_t region, uint32_t group, uint32_t id, uint32_t readers) const
+    {
+        const uint32_t slot = group * Cubes + id;
+        if ((id + 1) % ReaderGroup == 0 || id + 1 == readers)
+            for (uint32_t i = 1; i <= id % ReaderGroup; ++i)
+                wait(region, slot - i);
+        publish(region, slot);
+    }
+
+    __aicore__ inline void waitReaders(uint32_t region, uint32_t group, uint32_t readers) const
+    {
+        for (uint32_t end = ReaderGroup; end < readers; end += ReaderGroup)
+            wait(region, group * Cubes + end - 1);
+        wait(region, group * Cubes + readers - 1);
+    }
+
     __aicore__ inline SourceSpan span(uint32_t group, uint32_t expert) const
     {
         auto* ptr = reinterpret_cast<__gm__ uint64_t*>(base + WavePlans + group * 256);

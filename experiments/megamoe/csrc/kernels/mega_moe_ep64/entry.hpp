@@ -652,13 +652,13 @@ struct Router : Gateway {
         fence<HardEvent::S_MTE3>();
         DataCopy(gm<uint32_t>(table + id * 64), hist, 16);
         fence<HardEvent::MTE3_S>();
-        wave.publish(HistogramReady, group * Cubes + id);
+        wave.publishReader(HistogramReady, group, id, readers);
         trace.waveEvent(wave.index, 3);
         // Source addresses are already known. Hide the first row reads
         // behind the other workers' scans and the expert prefix calculation.
         uint32_t piece = 0;
         if (!direct) fetchRows(stage, hits, n < chunk ? n : chunk, inputs, spans, piece);
-        for (uint32_t i = 0; i < readers; ++i) wave.wait(HistogramReady, group * Cubes + i);
+        wave.waitReaders(HistogramReady, group, readers);
         fence<HardEvent::S_MTE2>();
         trace.waveEvent(wave.index, 28);
         DataCopy(hist, gm<uint32_t>(table), readers * 16);
@@ -752,9 +752,9 @@ struct Router : Gateway {
         }
         fence<HardEvent::MTE3_S>();
         trace.waveEvent(wave.index, 29);
-        wave.publish(GatherReady, group * Cubes + id);
+        wave.publishReader(GatherReady, group, id, readers);
         if (id == 0) {
-            for (uint32_t i = 0; i < readers; ++i) wave.wait(GatherReady, group * Cubes + i);
+            wave.waitReaders(GatherReady, group, readers);
             wave.publish(GroupReady, group);
         }
         trace.waveEvent(wave.index, 5);
