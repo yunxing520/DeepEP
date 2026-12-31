@@ -227,6 +227,7 @@ def core_events(row, cube, host_fold, states):
     result = [int(row[0])]
     waves = host_fold and len(row) == 256
     row_stream = not host_fold and bool(row[36])
+    stripe_stream = row_stream and not cube and bool(row[37])
     interleaved = waves and not cube and bool(row[100])
     prefix = ""
 
@@ -433,7 +434,7 @@ def core_events(row, cube, host_fold, states):
 
     if not cube:
         until(22, '初始化', 'control')
-        until(23, '等待序号同步', 'sync')
+        until(23, '发布本核序号' if stripe_stream else '等待序号同步', 'control' if stripe_stream else 'sync')
         until(24, '打包输入与路由', 'route')
         until(1, '等待打包完成', 'sync')
         receive = 45 if waves and row[45] else 2
@@ -448,13 +449,16 @@ def core_events(row, cube, host_fold, states):
         until(26, '等待全部输入分片', 'sync')
         if row[27]:
             until(27, '通知本机输入就绪', 'transfer')
-            until(28, '等待本机输入就绪', 'wait')
+            until(28, '完成输入通知' if stripe_stream else '等待本机输入就绪', 'control' if stripe_stream else 'wait')
         else:
             until(28, '输入控制', 'control')
-        until(3, '等待本机输入同步', 'sync')
+        until(3, '准备读取源数据' if stripe_stream else '等待本机输入同步', 'control' if stripe_stream else 'sync')
         for start in (39, 41):
             if row[start]:
-                until(start, '路由扫描', 'route')
+                if stripe_stream and start == 39:
+                    until(start, '等待本核源数据与发起元数据 GET', 'wait')
+                else:
+                    until(start, '路由扫描', 'route')
                 until(start + 1, '等待元数据 GET', 'wait')
         until(4, '扫描与整理路由', 'route')
         until(29, '等待直方图同步', 'sync')
@@ -554,13 +558,13 @@ def core_events(row, cube, host_fold, states):
             until(31, '发送完成通知', 'transfer')
             until(32, '等待本机返回行', 'wait')
         if not waves:
-            until(14, '等待本机回传同步', 'sync')
+            until(14, '切换到回传队列' if stripe_stream else '等待本机回传同步', 'control' if stripe_stream else 'sync')
             if row[33]:
                 until(33, 'RoCE 回传', 'transfer')
                 until(15, '等待远端回传', 'wait')
             else:
                 until(15, '跳过回传发送', 'control')
-        until(16, '等待全部回传分片', 'sync')
+        until(16, '等待所需回传分片' if stripe_stream else '等待全部回传分片', 'wait' if stripe_stream else 'sync')
         until(21, '最终归并', 'fold')
     until(17, '计算结束' if cube else '回收 CQ 与收尾', 'control' if cube else 'wait')
     return result

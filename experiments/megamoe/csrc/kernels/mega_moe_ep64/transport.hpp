@@ -194,18 +194,19 @@ struct Gateway {
     // The worker for source host 0 also owns QP0 on this peer.
     __aicore__ inline void publishInputs() const
     {
-        PipeBarrier<PIPE_ALL>();
+        if constexpr (!Replica) PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
         trace.event(26);
         if (worker < Lanes && worker != lane()) {
             const auto route = localRoute(rank, worker);
             signal(route, LocalFlags + lane() * Line);
             trace.event(27);
-            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + LocalFlags + worker * Line),
-                           epoch, route.peer);
+            if constexpr (!Replica)
+                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + LocalFlags + worker * Line),
+                               epoch, route.peer);
         }
         trace.event(28);
-        SyncAll<true>();
+        if constexpr (!Replica) SyncAll<true>();
     }
 
     // The same worker posts all rows and the SO commit on each QP. Empty
@@ -215,8 +216,27 @@ struct Gateway {
         for (uint32_t source = worker; source < World; source += Vectors) {
             const auto route = localRoute(rank, source);
             if (route.peer != rank) signal(route, route.commit);
+            else if constexpr (Replica) {
+                fence<HardEvent::MTE3_S>();
+                WriteGmBypassDCache(reinterpret_cast<__gm__ uint32_t*>(base + route.commit), epoch);
+            }
         }
         trace.event(31);
+        if constexpr (Replica) {
+            // Each QP needs only the local contributions for its source
+            // host. Other gateway groups can keep filling their buffers.
+            const uint32_t source = worker / Stripes, stripe = worker % Stripes;
+            if (source < Hosts && stripe < activeStripes(batch) && stripe * stripeTokens(batch) < batch) {
+                for (uint32_t i = 0; i < Lanes; ++i) {
+                    const auto route = localRoute(rank, source * Lanes + i);
+                    RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + route.wait), epoch, route.peer);
+                }
+                if (source == host())
+                    WriteGmBypassDCache(reinterpret_cast<__gm__ uint32_t*>(base + PlanReady + stripe * Line), epoch);
+            }
+            trace.event(32);
+            return;
+        }
         for (uint32_t source = worker; source < World; source += Vectors) {
             const auto route = localRoute(rank, source);
             if (route.peer != rank)
@@ -336,7 +356,8 @@ struct Gateway {
             trace.mark(1);
         } else {
             if (Replica && worker < activeStripes(batch)) publishRoutes(ids, meta);
-            PipeBarrier<PIPE_ALL>();
+            if constexpr (Replica) fence<HardEvent::MTE3_S>();
+            else PipeBarrier<PIPE_ALL>();
             trace.event(24);
             SyncAll<true>();
             trace.mark(1);

@@ -178,6 +178,9 @@ struct Router : Gateway {
         uint32_t begin[(World + Vectors - 1) / Vectors] = {};
         for (uint32_t source = worker; source < World; source += Vectors) {
             const auto route = localRoute(rank, source);
+            if (Replica && route.peer != rank)
+                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + LocalFlags + source % Lanes * Line),
+                               epoch, route.peer);
             fetch(route, route.metadata, route.input + batch * (TokenBytes - RouteBytes), batch * RouteBytes);
         }
         for (uint32_t source = worker; source < World; source += Vectors) {
@@ -239,7 +242,7 @@ struct Router : Gateway {
             DataCopy(gm<uint32_t>(base + Histogram + source * 64), hist, 16);
             fence<HardEvent::MTE3_S>();
         }
-        PipeBarrier<PIPE_ALL>();
+        if constexpr (!Replica) PipeBarrier<PIPE_ALL>();
         trace.mark(4);
         SyncAll<true>();
         trace.event(29);
@@ -1135,6 +1138,20 @@ struct Router : Gateway {
         trace.mark(7);
     }
 
+    // A decoder reads one compact stripe at a time. Remote commits
+    // cover both payloads and zero-packet responses.
+    __aicore__ inline void waitReturnStripe(uint32_t token) const
+    {
+        const uint32_t stripe = token / stripeTokens(batch);
+        Wave{base, epoch, 0}.wait(PlanReady, stripe);
+        for (uint32_t source = 0; source < Hosts; ++source) {
+            if (source == host()) continue;
+            const auto packet = transfer(true, host(), source, stripe, batch, 0);
+            RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
+                           epoch, source * Lanes + lane());
+        }
+    }
+
     __aicore__ inline void combine(GM_ADDR output, uint32_t packetCount) const
     {
         auto routes = ub<uint32_t>(RoutesUB, MaxSlots);
@@ -1180,11 +1197,16 @@ struct Router : Gateway {
         trace.mark(14);
         exchange<true>(packetCount);
         trace.mark(15);
-        PipeBarrier<PIPE_ALL>();
-        SyncAll<true>();
+        if constexpr (Replica) {
+            if (worker < batch) waitReturnStripe(worker);
+        } else {
+            PipeBarrier<PIPE_ALL>();
+            SyncAll<true>();
+        }
         trace.mark(16);
         auto order = ub<uint32_t>(0, TopK);
         for (uint32_t t = worker; t < batch; t += Vectors) {
+            if (Replica && t != worker) waitReturnStripe(t);
             fence<HardEvent::S_MTE2>();
             DataCopy(order, gm<uint32_t>(base + FoldPlan + t * TopK * 4), TopK);
             fence<HardEvent::MTE2_S>();
@@ -1240,8 +1262,8 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
         if constexpr (!HostFold) {
             WriteGmBypassDCache(credit, epoch);
             trace.event(22);
-            SyncAll<true>();
             trace.event(23);
+            trace.event(37);
         }
     }
     Router router{{base, rank, batch, epoch, static_cast<uint32_t>(GetBlockIdx()), trace}};
