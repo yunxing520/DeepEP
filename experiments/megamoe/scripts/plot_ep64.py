@@ -74,7 +74,7 @@ def load_multi_case(folder, phases):
     return np.stack(stamps, axis=1), np.stack(counters, axis=1), durations
 
 
-def multi_events(row, core, phases, states):
+def multi_events(row, core, phases, states, window_count):
     points = []
 
     def mark(slot, name, kind):
@@ -122,7 +122,7 @@ def multi_events(row, core, phases, states):
             mark(base + 9, prefix + 'SwiGLU、H256 与后续配对等待', 'activation')
         fold(base + 12, prefix)
         mark(base + 16, prefix + '等待首窗口规约完成', 'wait')
-        for window in range(4):
+        for window in range(window_count):
             mark(base + 17 + window, prefix + f'窗口 {window + 1} 就绪并提交 PUT', 'transfer')
     if not cube:
         fold(12, '机内')
@@ -159,7 +159,11 @@ def multi_transfers(stamps, times, rank, phases):
         start = starts[phase]
         observer = observers[phase][owner - first_owner[phase]]
         count = (stripe_tokens(batch, stripe) + width - 1) // width
-        rows = stamps[worker, start + 21:start + 21 + count]
+        if width == 8:
+            packed = int(stamps[worker, start + 11])
+            rows = np.array([(packed >> (8 * w)) & 255 for w in range(count)])
+        else:
+            rows = stamps[worker, start + 21:start + 21 + count]
         if rows.sum() != stamps[worker, start + 7]:
             raise ValueError(f'Incorrect window sizes for rank {rank}, worker {worker}')
         for window, n in enumerate(rows):
@@ -690,7 +694,8 @@ def core_sample(folder, sample, host_fold):
                 transfers.extend(sends)
                 arrivals.append(bounds)
                 packets.append(sum(item['return_bytes'] for item in sends) // 4160)
-                tracks = [multi_events(row, i, phases, states) for i, row in enumerate(rows)]
+                windows = 64 // int(stamps[0, 11])
+                tracks = [multi_events(row, i, phases, states, windows) for i, row in enumerate(rows)]
                 ranks.append(tracks[56:] + tracks[:56])
                 continue
             if host_fold and stamps.shape[1] == 256:

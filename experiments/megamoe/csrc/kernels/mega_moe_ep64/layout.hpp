@@ -55,12 +55,15 @@ constexpr uint32_t MaxBatch = 512, MaxSlots = MaxBatch * TopK;
 constexpr uint32_t MinFoldBatch = Vectors;
 static_assert(Vectors % Stripes == 0);
 constexpr uint32_t MaxStripeTokens = MaxBatch / Stripes;
-constexpr uint32_t ReturnRows = 16;
+#ifndef DEEPEP_EP64_RETURN_ROWS
+#define DEEPEP_EP64_RETURN_ROWS 16
+#endif
+constexpr uint32_t ReturnRows = DEEPEP_EP64_RETURN_ROWS;
 constexpr uint32_t ReturnWindows = MaxStripeTokens / ReturnRows;
 constexpr uint32_t PacketOffset = 24;
 constexpr uint32_t CutEntries = PacketOffset + 8;
 static_assert(MaxFoldParts + 1 <= PacketOffset);
-static_assert(ReturnRows == 8 || ReturnRows == 16 || ReturnRows == MaxStripeTokens);
+static_assert(ReturnRows == 8 || ReturnRows == 16 || ReturnRows == 32 || ReturnRows == MaxStripeTokens);
 static_assert(ReturnWindows <= CutEntries - PacketOffset);
 // Before compaction a slot can receive at most one hit per source token.
 // After compaction allow up to twice the mean rank load, including M16 padding.

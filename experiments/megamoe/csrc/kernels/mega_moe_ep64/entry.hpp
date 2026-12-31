@@ -1032,6 +1032,9 @@ struct Router : Gateway {
             // as soon as its final producer is done, even for zero packets.
             const auto owner = queue(task.slice);
             uint32_t producer = 1, sent = 0;
+#ifdef DEEPEP_EP64_CORE_TRACE
+            uint64_t windowCounts = 0;
+#endif
             for (uint32_t start = 0; start < width; start += ReturnRows) {
                 const uint32_t window = start / ReturnRows;
                 const bool last = start + ReturnRows >= width;
@@ -1049,10 +1052,17 @@ struct Router : Gateway {
                 owner.exchange<true>(limit - sent, window, sent);
 #ifdef DEEPEP_EP64_CORE_TRACE
                 trace.waveEvent(phase, 17 + window);
-                trace.waveValue(phase, 21 + window, limit - sent);
+                if constexpr (ReturnWindows > 4)
+                    windowCounts |= uint64_t(limit - sent) << (window * 8);
+                else trace.waveValue(phase, 21 + window, limit - sent);
 #endif
                 sent = limit;
             }
+#ifdef DEEPEP_EP64_CORE_TRACE
+            // The QP owner is always an odd AIV. Slot 11 is used by
+            // activation on even AIVs, and holds up to eight byte counts here.
+            if constexpr (ReturnWindows > 4) trace.waveValue(phase, 11, windowCounts);
+#endif
         } else {
             for (uint32_t i = 1; i < workers; ++i)
                 wave.wait(FoldReady, startFlag + i);
