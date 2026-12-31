@@ -23,28 +23,6 @@ EP64_INLINE constexpr uint32_t alignRows(uint32_t count, uint32_t unit)
 
 constexpr uint32_t ShortRows = 48;
 
-// Word 11 of the middle plan stores the FC1/FC2 traversal order. Each
-// nibble is a physical expert slot. Put spans which can run independently
-// before any tile that has to inspect the tail plan.
-static_assert(Experts <= 11);
-struct MiddleOrder {
-    uint64_t ready = 0, deferred = 0;
-    uint32_t readyBits = 0, deferredBits = 0;
-
-    EP64_INLINE void add(uint32_t expert, uint32_t rows)
-    {
-        if (rows > FuseTailRows) {
-            ready |= uint64_t(expert) << readyBits;
-            readyBits += 4;
-        } else {
-            deferred |= uint64_t(expert) << deferredBits;
-            deferredBits += 4;
-        }
-    }
-
-    EP64_INLINE uint64_t packed() const { return ready | (deferred << readyBits); }
-};
-
 struct SourceSpan {
     uint32_t row, count, firstPair, capacity;
 
@@ -68,11 +46,14 @@ static_assert(WaveRows < 65536 && MaxGroupPairs < 65536);
 // A mismatched second group always fits in the remaining compact tail.
 constexpr uint32_t SpareRows = WaveRows - Rows - 16 * Experts;
 EP64_INLINE SourceSpan placeSpan(uint32_t& cursor, uint32_t& pair, uint32_t& spare, uint32_t count,
-                                 bool second, SourceSpan previous, uint32_t compactRows = ShortRows)
+                                 uint32_t group, SourceSpan previous)
 {
     uint32_t row = cursor;
     uint32_t capacity = alignRows(count, 16);
-    if (!second) {
+    if (group > 1) {
+        // Independent waves share the second bank, but never an M16 sector.
+        cursor += capacity;
+    } else if (group == 0) {
         uint32_t extra = 0;
         if (count && count <= ShortRows) extra = PairRows - capacity;
         else if (count && count <= PairRows) extra = 256 - capacity;
@@ -89,7 +70,7 @@ EP64_INLINE SourceSpan placeSpan(uint32_t& cursor, uint32_t& pair, uint32_t& spa
     } else {
         // Two short spans can share one FC1 invocation, including an
         // unaligned internal boundary. Every independent tile starts at M16.
-        const bool compact = previous.count <= compactRows && previous.count + count <= PairRows;
+        const bool compact = previous.count <= ShortRows && previous.count + count <= PairRows;
         const uint32_t append = previous.row + (compact ? previous.count : alignRows(previous.count, 16));
         if (append + count <= previous.end()) row = append;
         else cursor += alignRows(count, 16);
@@ -114,12 +95,12 @@ EP64_INLINE constexpr uint32_t tileStart(uint32_t rows, uint32_t parts, uint32_t
 
 EP64_INLINE constexpr uint32_t phaseFor(uint32_t group)
 {
-    return DownPhases == 3 && group == 3 ? 2 : group / 2;
+    return group ? group - 1 : 0;
 }
 
 EP64_INLINE constexpr bool oddFoldOnly(uint32_t group)
 {
-    return group == 1 || (DownPhases == 3 && group == 2);
+    return group && group < DownPhases;
 }
 
 // Segment 0 covers local input. The remote segments cover the same
@@ -131,9 +112,9 @@ struct Segment {
 EP64_INLINE constexpr Segment segmentFor(uint32_t group)
 {
     if (group == 0) return {0, Stripes};
-    if (group == 1) return {0, FirstStripes * RemoteHosts};
-    if (group == 2) return {FirstStripes * RemoteHosts, MiddleStripes * RemoteHosts};
-    return {(FirstStripes + MiddleStripes) * RemoteHosts, TailStripes * RemoteHosts};
+    const uint32_t first = (group - 1) * Stripes / DownPhases;
+    const uint32_t end = group * Stripes / DownPhases;
+    return {first * RemoteHosts, (end - first) * RemoteHosts};
 }
 
 struct Slice {
@@ -154,30 +135,21 @@ EP64_INLINE constexpr Slice remoteSlice(uint32_t owner)
 EP64_INLINE constexpr uint32_t localGroup(uint32_t stripe)
 {
     if (stripe < LocalFirst) return 0;
-    return stripe < LocalFirst + LocalMiddle ? 2 : 3;
+    return stripe == LocalFirst ? 1 + DownPhases / 2 : DownPhases;
 }
 
 EP64_INLINE constexpr uint32_t gatherStripes(uint32_t group)
 {
     if (!group) return LocalFirst;
-    const uint32_t count = segmentFor(group).count;
-    return group == 1 ? count : count + (group == 2 ? LocalMiddle : LocalTail);
+    return segmentFor(group).count + (group == localGroup(LocalFirst) || group == DownPhases);
 }
-
-// The first input queues have already sent everything before G2 ends.
-// Their owners can fold a prefix while other odd AIVs fetch G3.
-constexpr uint32_t EarlyOwners = FirstStripes * RemoteHosts;
-constexpr uint32_t TailReaders = Cubes - EarlyOwners;
-static_assert(TailReaders >= Lanes && TailReaders >= segmentFor(3).count);
-static_assert(gatherStripes(3) * Lanes * MaxStripeTokens * TopK <= TailReaders * MaxSlots);
 
 EP64_INLINE constexpr Slice gatherSlice(uint32_t group, uint32_t position)
 {
     if (!group) return {0, position};
     const auto segment = segmentFor(group);
     if (position < segment.count) return remoteSlice(segment.first + position);
-    const uint32_t first = group == 2 ? LocalFirst : LocalFirst + LocalMiddle;
-    return {0, first + position - segment.count};
+    return {0, group == DownPhases ? Stripes - 1 : LocalFirst};
 }
 
 struct FoldTask {

@@ -110,6 +110,7 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
     ProjectionJob block, previous{};
     uint32_t pending = InvalidSlot;
     for (uint32_t job = AscendC::GetBlockIdx(); cursor.next(job, block); job += Cubes) {
+        if (job < Cubes) trace.waveEvent(wave.index, first ? 1 : 4);
         auto b = tensor<F4>(w + block.expert * N * K / 2, layoutB);
         auto sb = tensor<Scale>(sw + block.expert * N * K / 32, scaleB);
         auto ta = GetTile(a, tla::MakeCoord(block.row, 0), tla::MakeShape(block.count, K));
@@ -135,7 +136,9 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
                     // the previous tile. FIX_S is private to this queue.
                     if (pending != InvalidSlot) {
                         wave.publishTile(pending, previous);
-                        trace.tileEvent((HostFold ? 96 : 100) + pending / Cubes);
+                        if constexpr (HostFold) {
+                            if (pending / Cubes < 24) trace.waveEvent(wave.index, 6 + pending / Cubes);
+                        } else trace.tileEvent(100 + pending / Cubes);
                     }
                     AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
                     previous = block;
@@ -149,11 +152,14 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
     if constexpr (!first && Replica) {
         if (pending != InvalidSlot) {
             wave.publishTile(pending, previous);
-            trace.tileEvent((HostFold ? 96 : 100) + pending / Cubes);
+            if constexpr (HostFold) {
+                if (pending / Cubes < 24) trace.waveEvent(wave.index, 6 + pending / Cubes);
+            } else trace.tileEvent(100 + pending / Cubes);
         }
     }
     if constexpr (first) {
-        trace.event(HostFold ? (wave.index == 2 ? 13 : 9) : 35);
+        if constexpr (HostFold) trace.waveEvent(wave.index, 2);
+        else trace.event(35);
         asc_sync_intra_wait(PIPE_FIX, PairEmpty);
         asc_sync_intra_wait(PIPE_FIX, (HostFold ? 1 : SecondAiv) | PairEmpty);
         if constexpr (HostFold) asc_sync_intra_arrive(PIPE_FIX, DrainedCredit);

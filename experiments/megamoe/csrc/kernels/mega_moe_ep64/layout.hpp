@@ -6,36 +6,25 @@ namespace MegaMoeImpl::EP64 {
 constexpr uint32_t Hosts = 4, Lanes = 16, World = Hosts * Lanes;
 constexpr uint32_t Cubes = 28, Vectors = Cubes * 2, Stripes = 8;
 constexpr uint32_t RemoteHosts = Hosts - 1;
-constexpr uint32_t FirstStripes = 2;
-constexpr uint32_t LaunchStripes = 2;
-constexpr uint32_t InputQueues = 8;
-static_assert(InputQueues >= 1 && InputQueues <= Stripes);
-constexpr uint32_t MiddleStripes = (Stripes - FirstStripes + 1) / 2;
-constexpr uint32_t TailStripes = Stripes - FirstStripes - MiddleStripes;
+// Each remote wave owns a consecutive subset of all eight input QPs.
+// W1 can start FC1 on local rows before receiving any remote inputs.
+#ifndef DEEPEP_EP64_WAVES
+#define DEEPEP_EP64_WAVES 3
+#endif
+constexpr uint32_t DownPhases = DEEPEP_EP64_WAVES;
+static_assert(3 <= DownPhases && DownPhases <= Stripes);
+constexpr uint32_t GroupCount = DownPhases + 1;
+constexpr uint32_t FirstStripes = Stripes / DownPhases;
+constexpr uint32_t LaunchStripes = 2, InputQueues = Stripes;
+constexpr uint32_t FirstSubmit = 5;
 constexpr uint32_t LocalFirst = 6;
-constexpr uint32_t LocalMiddle = (Stripes - LocalFirst + 1) / 2;
-constexpr uint32_t LocalTail = Stripes - LocalFirst - LocalMiddle;
 constexpr uint32_t MaxGatherStripes = 14;
-static_assert(LocalFirst > 0 && LocalFirst <= Stripes);
-static_assert(MiddleStripes * RemoteHosts + LocalMiddle <= MaxGatherStripes);
-static_assert(TailStripes * RemoteHosts + LocalTail <= MaxGatherStripes);
-// W1 pairs local input with the first remote segment. The next
-// two segments can each proceed through FC1, activation and FC2 alone.
-constexpr uint32_t DownPhases = 3;
-constexpr uint32_t FuseTailRows = 48;
-// UDMA queues 0..2 serve either odd or even gather workers, one
-// producer per (peer, queue). Queue 3 is reserved for control traffic.
+static_assert(LocalFirst + 2 == Stripes);
+static_assert(RemoteHosts * ((Stripes + DownPhases - 1) / DownPhases) + 1 <= MaxGatherStripes);
+// UDMA queues 0..2 serve gather workers. Queue 3 carries control traffic.
 constexpr uint32_t DirectGroups = 0;
-static_assert((DirectGroups & ~6U) == 0 || (DirectGroups & ~9U) == 0);
-static_assert(Cubes <= 2 * Lanes);
-static_assert(DownPhases == 2 || DownPhases == 3);
-constexpr uint32_t MaxFoldParts = 2 * ((Cubes + 2 * RemoteHosts - 1) / (2 * RemoteHosts));
-static_assert(FirstStripes >= 1 && FirstStripes <= 4);
-static_assert((Cubes + FirstStripes * RemoteHosts - 1) / (FirstStripes * RemoteHosts) <= MaxFoldParts);
-static_assert(MiddleStripes >= 2 && TailStripes >= 2);
-static_assert(LaunchStripes > 0 && LaunchStripes <= FirstStripes + MiddleStripes);
-static_assert(RemoteHosts * Stripes <= Cubes);
-static_assert(MaxFoldParts + 1 < 16);  // One 64-byte cut table includes the packet count.
+static_assert(Cubes <= 2 * Lanes && RemoteHosts * Stripes <= Cubes);
+constexpr uint32_t MaxFoldParts = 2 * ((Cubes + RemoteHosts - 1) / RemoteHosts);
 constexpr uint32_t H = 4096, I = 1536, TopK = 8;
 #ifdef DEEPEP_EP64_REPLICA
 constexpr bool Replica = true;
@@ -57,9 +46,11 @@ static_assert(Vectors % Stripes == 0);
 constexpr uint32_t MaxStripeTokens = MaxBatch / Stripes;
 constexpr uint32_t ReturnRows = 16;
 constexpr uint32_t ReturnWindows = MaxStripeTokens / ReturnRows;
-constexpr uint32_t CutEntries = 16 + 8;
+constexpr uint32_t PacketOffset = 24;
+constexpr uint32_t CutEntries = PacketOffset + 8;
+static_assert(MaxFoldParts + 1 <= PacketOffset);
 static_assert(ReturnRows == 8 || ReturnRows == 16 || ReturnRows == MaxStripeTokens);
-static_assert(ReturnWindows <= CutEntries - 16);
+static_assert(ReturnWindows <= CutEntries - PacketOffset);
 // Before compaction a slot can receive at most one hit per source token.
 // After compaction allow up to twice the mean rank load, including M16 padding.
 constexpr uint32_t Pitch = Replica ? MaxBatch : 416;
@@ -196,6 +187,7 @@ constexpr uint32_t WorkspaceBytes = Replica ? ReplicaWorkspaceBytes : 208U << 20
 // start before its partner is available. The first group reserves room
 // for appending expert rows from the second source.
 constexpr uint32_t WaveRows = Rows + Experts * 256;
+static_assert(!Replica || Rows + (DownPhases - 1) * Experts * 16 <= WaveRows);
 constexpr uint32_t HostSend = Returned;
 constexpr uint32_t HostInbox = HostSend + Hosts * MaxBatch * PacketBytes;
 constexpr uint32_t WaveInput = HostInbox + Hosts * MaxBatch * PacketBytes;
@@ -206,17 +198,17 @@ constexpr uint32_t WaveMap = WaveDown + 2 * WaveRows * H * 2;
 constexpr uint32_t WaveSlots = WaveMap + World * MetadataStride;
 constexpr uint32_t WaveReceive = WaveSlots + Hosts * MaxBatch * 4;
 constexpr uint32_t WaveHist = WaveReceive + Hosts * MaxBatch * 4;
-constexpr uint32_t WaveCounts = WaveHist + Hosts * Cubes * 64;
-constexpr uint32_t WavePlans = WaveCounts + Hosts * 64;
-constexpr uint32_t WaveCuts = WavePlans + Hosts * 256;
+constexpr uint32_t WaveCounts = WaveHist + GroupCount * Cubes * 64;
+constexpr uint32_t WavePlans = WaveCounts + GroupCount * 64;
+constexpr uint32_t WaveCuts = WavePlans + GroupCount * 256;
 constexpr uint32_t WaveFlags = (WaveCuts + Hosts * Stripes * CutEntries * 4 + Line - 1) / Line * Line;
 constexpr uint32_t MaxGroupPairs = (Rows / PairRows + Experts) * PairColumns;
 constexpr uint32_t HistogramReady = WaveFlags;
-constexpr uint32_t GatherReady = HistogramReady + Hosts * Cubes * Line;
-constexpr uint32_t LayoutReady = GatherReady + Hosts * Cubes * Line;
-constexpr uint32_t GroupReady = LayoutReady + 2 * Line;
-constexpr uint32_t PairReady = GroupReady + Hosts * Line;
-constexpr uint32_t MapReady = PairReady + Hosts * MaxGroupPairs * Line;
+constexpr uint32_t GatherReady = HistogramReady + GroupCount * Cubes * Line;
+constexpr uint32_t LayoutReady = GatherReady + GroupCount * Cubes * Line;
+constexpr uint32_t GroupReady = LayoutReady + GroupCount * Line;
+constexpr uint32_t PairReady = GroupReady + GroupCount * Line;
+constexpr uint32_t MapReady = PairReady + GroupCount * MaxGroupPairs * Line;
 constexpr uint32_t PlanReady = MapReady + DownPhases * Lanes * Line;
 constexpr uint32_t FoldReady = PlanReady + Hosts * Stripes * Line;
 constexpr uint32_t StripeReady = FoldReady + Hosts * Stripes * MaxFoldParts * Line;

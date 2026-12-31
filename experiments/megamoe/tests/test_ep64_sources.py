@@ -9,8 +9,8 @@ import pytest
 from deep_ep_experimental.megamoe.ep64_routes import make_routes
 
 
-@pytest.fixture(scope="module")
-def planner(tmp_path_factory):
+@pytest.fixture(scope="module", params=range(3, 9))
+def planner(tmp_path_factory, request):
     compiler = shutil.which("g++")
     if not compiler:
         pytest.skip("requires g++")
@@ -41,7 +41,7 @@ alignas(512) static uint8_t memory[ReplicaWorkspaceBytes];
 int main(int argc, char**) {
     static_assert(WaveEnd < ReplicaWorkspaceBytes);
     if (argc > 1) {
-        for (uint32_t group = 0; group < Hosts; ++group) {
+        for (uint32_t group = 0; group < GroupCount; ++group) {
             for (uint32_t i = 0; i < gatherStripes(group); ++i) {
                 const auto part = gatherSlice(group, i);
                 if (!part.peer) assert(localGroup(part.stripe) == group);
@@ -53,53 +53,35 @@ int main(int argc, char**) {
     uint32_t epoch = 0, batch;
     while (std::cin >> batch) {
         ++epoch;
-        uint32_t hits[Hosts][Experts];
+        uint32_t hits[GroupCount][Experts];
         for (auto& group : hits) for (auto& n : group) std::cin >> n;
         for (uint32_t w = 0; w < 2; ++w) {
             Wave wave{memory, epoch, w};
             std::vector<int> owner(WaveRows, -1);
             uint32_t row = 0, total = 0, spare = SpareRows;
-            std::array<uint32_t, 2> pairs{};
-            for (uint32_t part = 0; part < 2; ++part) {
-                const auto g = w * 2 + part;
-                MiddleOrder order;
+            std::array<uint32_t, GroupCount> pairs{};
+            const uint32_t firstGroup = w ? 2 : 0;
+            const uint32_t lastGroup = w ? GroupCount : 2;
+            for (uint32_t g = firstGroup; g < lastGroup; ++g) {
                 auto* ptr = reinterpret_cast<uint64_t*>(memory + WavePlans + g * 256);
                 for (uint32_t e = 0; e < Experts; ++e) {
-                    auto prev = part ? wave.span(g-1,e) : SourceSpan{};
-                    auto span = placeSpan(row, pairs[part], spare, hits[g][e], part, prev,
-                                          wave.independent() ? FuseTailRows : ShortRows);
+                    auto prev = g == 1 ? wave.span(0,e) : SourceSpan{};
+                    auto span = placeSpan(row, pairs[g], spare, hits[g][e], g, prev);
                     ptr[e] = span.packed();
-                    order.add(e, span.count);
                     for (uint32_t i = span.row; i < span.row + span.count; ++i) {
                         assert(i < WaveRows && owner[i] == -1);
                         owner[i] = e;
                     }
                     total += span.count;
                 }
-                ptr[Experts] = order.packed();
-                // Hold back G3 and consume every independent middle FC1
-                // job. Reaching wave.wait(GroupReady, 3) here would hang.
-                if (g == 2 && DownPhases == 3) {
-                    wave.publish(GroupReady, 2);
-                    WaveCursor<true, PairRows> available{{memory, epoch, 1}};
-                    uint32_t job = 0;
-                    for (uint32_t e = 0; e < Experts; ++e) {
-                        if (hits[g][e] <= FuseTailRows) continue;
-                        auto tiles = (hits[g][e] + PairRows - 1) / PairRows;
-                        for (uint32_t i = 0; i < tiles * PairColumns; ++i) {
-                            ProjectionJob t;
-                            assert(available.next(job++, t) && t.expert == e);
-                        }
-                    }
-                }
-                assert(pairs[part] <= MaxGroupPairs);
+                assert(pairs[g] <= MaxGroupPairs);
                 wave.publish(GroupReady,g);
             }
             assert(row <= WaveRows);
             std::vector<uint32_t> first(WaveRows), second(WaveRows);
             std::vector<uint32_t> sectorOwner(WaveRows / SectorRows, InvalidSlot);
             uint32_t notices = 0, count1 = 0, count2 = 0;
-            for (uint32_t phase = phaseFor(2*w); phase <= phaseFor(2*w+1); ++phase) {
+            for (uint32_t phase = phaseFor(firstGroup); phase <= phaseFor(lastGroup - 1); ++phase) {
                 Wave active{memory, epoch, phase};
                 assert(active.bank() == w);
                 for (uint32_t core = 0; core < Cubes; ++core) {
@@ -117,9 +99,8 @@ int main(int argc, char**) {
                         }
                         for (auto q : {producer.pair, producer.otherPair}) {
                             if (q==InvalidSlot) continue;
-                            assert(phaseFor(q / MaxGroupPairs) == phase ||
-                                   (phase == 1 && q == producer.otherPair && q / MaxGroupPairs == 3));
-                            assert(q % MaxGroupPairs < pairs[q / MaxGroupPairs % 2]);
+                            assert(phaseFor(q / MaxGroupPairs) == phase);
+                            assert(q % MaxGroupPairs < pairs[q / MaxGroupPairs]);
                             assert(asc_load_dev(reinterpret_cast<uint32_t*>(memory+PairReady+q*Line)) != epoch);
                             wave.publish(PairReady,q);
                             ++notices;
@@ -149,7 +130,9 @@ int main(int argc, char**) {
                     }
                 }
             }
-            assert(notices == pairs[0]+pairs[1]);
+            uint32_t expected = 0;
+            for (auto n : pairs) expected += n;
+            assert(notices == expected);
             for (uint32_t i=0; i<WaveRows; ++i)
                 if (owner[i]>=0) assert(first[i]==63 && second[i]==65535);
             std::cout << total << ' ' << notices << ' ' << count1 << ' ' << count2 << '\n';
@@ -199,13 +182,12 @@ int main(int argc, char**) {
             for (uint32_t peer = 0; peer < Hosts; ++peer) {
                 const Slice slice{peer, stripe};
                 uint32_t workers = 0, mask = 0, planners = 0;
-                for (uint32_t group = 0; group < Hosts; ++group) {
+                for (uint32_t group = 0; group < GroupCount; ++group) {
                     for (uint32_t worker = 0; worker < Vectors; ++worker) {
                         const auto task = foldTask(worker, group);
                         if (task.slice.slot() != slice.slot()) continue;
                         const auto owner = peer ? slice.owner() : stripe;
                         if (worker / 2 == owner && worker % 2 == (group != 0)) {
-                            if (group == 3) assert(worker / 2 >= EarlyOwners);
                             ++planners;
                         }
                         if (oddFoldOnly(group) && worker % 2 == 0) continue;
@@ -241,7 +223,8 @@ int main(int argc, char**) {
     }
 }
 """
-    subprocess.run([compiler, "-std=c++17", "-O2", "-I", str(Path(__file__).parents[1] / "csrc"),
+    subprocess.run([compiler, "-std=c++17", "-O2", f"-DDEEPEP_EP64_WAVES={request.param}",
+                    "-I", str(Path(__file__).parents[1] / "csrc"),
                     "-x", "c++", "-", "-o", binary], input=code, text=True, check=True)
     return binary
 
@@ -258,9 +241,10 @@ def test_source_schedule(planner, bs, routing):
     # in gather order, independently of the FC1/FC2 tiler.
     tokens = [np.arange(s * bs // 8, (s + 1) * bs // 8) for s in range(8)]
     sources = np.arange(64).reshape(4, 16)
-    counts = np.empty((64, 4, 11), dtype=int)
+    n_groups = int(slices[:, 0].max()) + 1
+    counts = np.empty((64, n_groups, 11), dtype=int)
     for host in range(4):
-        for group in range(4):
+        for group in range(n_groups):
             selected = slices[slices[:, 0] == group]
             rows = np.concatenate([ids[sources[(peer + host) % 4]][:, tokens[stripe]]
                                    for _, peer, stripe in selected], axis=1)
@@ -274,26 +258,26 @@ def test_source_schedule(planner, bs, routing):
         groups = counts[rank]
         stripe_hits = (ids[((host + 1) % 4) * 16 + lane] // 176 == host).sum(axis=1)
         records.append(np.r_[bs, groups.ravel(), stripe_hits])
-        expected.extend(groups.reshape(2, -1).sum(axis=1))
+        expected.extend([groups[:2].sum(), groups[2:].sum()])
     result = subprocess.run([planner], input="\n".join(" ".join(map(str, r)) for r in records),
                             text=True, capture_output=True, timeout=30, check=True)
     actual = np.fromstring(result.stdout, sep=" ", dtype=int).reshape(-1, 4)
     np.testing.assert_array_equal(actual[:, 0], expected)
     assert actual[:, 0].sum() == bs * 64 * 8
-    if routing == "p99":
-        assert actual[:, 2].sum() < actual[:, 1].sum()
     assert (actual[:, 2] <= actual[:, 1]).all()
 
 
 def test_empty_and_extreme_spans(planner):
+    plan = subprocess.check_output([planner, "--segments"], text=True)
+    n_groups = int(np.fromstring(plan, sep=" ", dtype=int)[::3].max()) + 1
     rng = np.random.default_rng(12)
     records = []
     for count in [0, 1, 16, 47, 48, 49, 112, 113, 256, 511, 4096]:
-        group = np.zeros((4, 11), dtype=int)
-        group[:, 5] = [count, 4096-count, 4096-count, count]
+        group = np.zeros((n_groups, 11), dtype=int)
+        group[[0, 1, 2, -1], 5] = [count, 4096-count, 4096-count, count]
         records.append(np.r_[512, group.ravel(), np.zeros(512, dtype=int)])
     for _ in range(100):
-        group = rng.multinomial(7900, rng.dirichlet(np.full(44, .15)))
+        group = rng.multinomial(7900, rng.dirichlet(np.full(n_groups * 11, .15)))
         records.append(np.r_[512, group, rng.integers(9, size=512)])
     subprocess.run([planner], input="\n".join(" ".join(map(str, r)) for r in records),
                    text=True, capture_output=True, timeout=30, check=True)

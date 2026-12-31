@@ -383,6 +383,7 @@ struct Router : Gateway {
         tile.inputRowStrideElements = PairStride;
         tile.outputRowStrideElements = Rotation;
         tile.fullVectorLoopCount = Rotation / 64;
+        trace.waveEvent(wave.index, 7);
         asc_sync_intra_arrive(PIPE_MTE3, empty);
         if constexpr (HostFold) asc_sync_intra_arrive(PIPE_MTE3, PairEmpty + 1);
         constexpr uint32_t workers = HostFold ? Cubes : Vectors;
@@ -398,6 +399,7 @@ struct Router : Gateway {
 #ifdef DEEPEP_EP64_CORE_TRACE
             fence<HardEvent::MTE2_S>();
             trace.tileEvent(pairTraceSlot(job / workers) + 1);
+            if (job < workers) trace.waveEvent(wave.index, 8);
 #endif
             fence<HardEvent::MTE2_V>();
 #ifdef DEEPEP_EP64_TRACE
@@ -452,8 +454,9 @@ struct Router : Gateway {
         }
         if constexpr (HostFold) {
 #ifdef DEEPEP_EP64_CORE_TRACE
-            trace.counter(wave.index == 2 ? 30 : 28, active);
-            trace.counter(wave.index == 2 ? 31 : 29, rows);
+            trace.waveEvent(wave.index, 9);
+            trace.waveValue(wave.index, 10, active);
+            trace.waveValue(wave.index, 11, rows);
 #endif
         } else {
             trace.counter(19, active);
@@ -478,7 +481,7 @@ struct Router : Gateway {
         // successive stripes to the same ordered send queue. No dependency
         // on the reverse direction is needed to give the first PUT priority.
         for (uint32_t stripe = own.stripe; stripe < Stripes; stripe += InputQueues) {
-            if (tail != (stripe >= FirstStripes + MiddleStripes)) continue;
+            if (tail != (stripe >= FirstSubmit)) continue;
             if (!tail && own.stripe >= LaunchStripes && own.stripe == stripe) {
                 const auto source = sourceHost(host(), own.peer);
                 const auto gate = transfer(false, host(), source, stripe % LaunchStripes, batch, 0);
@@ -486,10 +489,9 @@ struct Router : Gateway {
             }
             RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + PackReady +
                            (MetadataPackers + stripe) * Line), epoch, rank);
-            if (stripe == own.stripe) trace.event(96);
+            trace.waveEvent(0, 26);
             queue({own.peer, stripe}).exchange<false>();
-            if (stripe == own.stripe) trace.event(97);
-            trace.event(32 + stripe);
+            trace.waveEvent(0, 27);
         }
     }
 
@@ -539,7 +541,7 @@ struct Router : Gateway {
 
     __aicore__ inline void gatherSource(uint32_t group) const
     {
-        const uint32_t readers = group == 3 ? TailReaders : Cubes;
+        constexpr uint32_t readers = Cubes;
         const uint32_t id = worker / 2 - (Cubes - readers);
         const auto segment = segmentFor(group);
         // Use a uniform virtual pitch to assign pieces without a prefix
@@ -557,8 +559,7 @@ struct Router : Gateway {
         // three adjacent workers can touch it, giving each a unique QP.
         const uint32_t qp = id % 3;
         const bool direct = ((DirectGroups >> group) & 1U) && firstLane != lane() && lastLane != lane();
-        const uint32_t event = 3 + group * 4;
-        const uint32_t detail = 100 + group * 5;
+        trace.waveEvent(wave.index, 0);
         if (group && id < segment.count) {
             // Observe every incoming commit locally before the stripe
             // planner uses it. Peer readers sample the same ordered GM
@@ -568,10 +569,8 @@ struct Router : Gateway {
             const auto input = transfer(false, host(), source, slice.stripe, batch, 0);
             RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + input.wait), epoch,
                            source * Lanes + lane());
-            trace.event(120 + group);
-            trace.event(detail);
+            trace.waveEvent(wave.index, 25);
         }
-        trace.event(event);
         constexpr uint32_t entries = 4096;
         constexpr uint32_t maxPieces = entries / (TopK * MaxStripeTokens) + 1;
         static_assert(((MaxGatherStripes * Lanes * MaxStripeTokens + Cubes - 1) / Cubes) * TopK <= entries);
@@ -623,7 +622,7 @@ struct Router : Gateway {
             const uint64_t start = GetSystemCycle();
             while (pending) {
                 const uint32_t available = committed(stripeFlags, markers, segments, pending);
-                if (available && pending == (1U << segments) - 1) trace.event(20 + group);
+                if (available && pending == (1U << segments) - 1) trace.waveEvent(wave.index, 1);
                 for (uint32_t i = 0; i < segments; ++i) {
                     if (!(available & (1U << i))) continue;
                     auto* route = reinterpret_cast<GM_ADDR>(addresses[i]);
@@ -633,9 +632,8 @@ struct Router : Gateway {
                 if (pending && GetSystemCycle() - start > MEGAMOE_ROCE_WAIT_TIMEOUT_CYCLES) trap();
             }
         }
-        trace.event(detail + 1);
         fence<HardEvent::MTE2_V>();
-        trace.event(detail + 2);
+        trace.waveEvent(wave.index, 2);
         asc_vf_call<compactRoutes>(reinterpret_cast<__ubuf__ uint32_t*>(ids.GetPhyAddr()),
                                    reinterpret_cast<__ubuf__ int32_t*>(hits.GetPhyAddr()),
                                    reinterpret_cast<__ubuf__ int32_t*>(size.GetPhyAddr()), spans[segments] * TopK,
@@ -652,48 +650,43 @@ struct Router : Gateway {
         DataCopy(gm<uint32_t>(table + id * 64), hist, 16);
         fence<HardEvent::MTE3_S>();
         wave.publish(HistogramReady, group * Cubes + id);
-        trace.event(event + 1);
+        trace.waveEvent(wave.index, 3);
         // Source addresses are already known. Hide the first row reads
         // behind the other workers' scans and the expert prefix calculation.
         uint32_t piece = 0;
         if (!direct) fetchRows(stage, hits, n < chunk ? n : chunk, inputs, spans, piece);
         for (uint32_t i = 0; i < readers; ++i) wave.wait(HistogramReady, group * Cubes + i);
         fence<HardEvent::S_MTE2>();
-        trace.event(detail + 3);
+        trace.waveEvent(wave.index, 28);
         DataCopy(hist, gm<uint32_t>(table), readers * 16);
         fence<HardEvent::MTE2_V>();
         asc_vf_call<rankPrefixes>(reinterpret_cast<__ubuf__ uint32_t*>(hist.GetPhyAddr()),
                                   reinterpret_cast<__ubuf__ uint32_t*>(prefixes.GetPhyAddr()), id, readers);
         fence<HardEvent::V_S>();
-        const bool second = group % 2;
-        if (second) wave.wait(LayoutReady, wave.bank());
-        uint32_t cursor = second ? wave.span(group - 1, Experts - 1).end() : 0;
+        // G1 appends to the local spans. Subsequent remote groups append
+        // to a compact bank, and only depend on the preceding layout.
+        const bool append = group == 1 || group > 2;
+        if (append) wave.wait(LayoutReady, group - 1);
+        uint32_t cursor = append ? wave.span(group - 1, Experts - 1).end() : 0;
         uint32_t pair = 0, spare = SpareRows;
-        MiddleOrder order;
         for (uint32_t e = 0; e < Experts; ++e) {
             const uint32_t count = prefixes.GetValue(e * 2);
-            const auto prev = second ? wave.span(group - 1, e) : SourceSpan{};
-            const auto span = placeSpan(cursor, pair, spare, count, second, prev,
-                                        wave.independent() ? FuseTailRows : ShortRows);
+            const auto prev = group == 1 ? wave.span(0, e) : SourceSpan{};
+            const auto span = placeSpan(cursor, pair, spare, count, group, prev);
             hist.SetValue(e, count);
             hist.SetValue(16 + e, span.row + prefixes.GetValue(e * 2 + 1));
-            if (id == 0) {
-                plan.SetValue(e, span.packed());
-                if (group == 2) order.add(e, count);
-            }
+            if (id == 0) plan.SetValue(e, span.packed());
         }
         if (cursor > WaveRows || pair > MaxGroupPairs) trap();
         if (id == 0) {
-            plan.SetValue(Experts, order.packed());
+            plan.SetValue(Experts, 0);
             fence<HardEvent::S_MTE3>();
             DataCopy(gm<uint64_t>(base + WavePlans + group * 256), plan, 12);
             DataCopy(gm<uint32_t>(base + WaveCounts + group * 64), hist, 16);
-            if (!second) {
-                fence<HardEvent::MTE3_S>();
-                wave.publish(LayoutReady, wave.bank());
-            }
+            fence<HardEvent::MTE3_S>();
+            wave.publish(LayoutReady, group);
         }
-        trace.event(event + 2);
+        trace.waveEvent(wave.index, 4);
         const uint32_t destination = WaveInput + wave.bank() * WaveRows * PayloadBytes;
         if (direct) {
             // Place complete MXFP4 rows at their expert offsets without
@@ -751,15 +744,15 @@ struct Router : Gateway {
                 drain(localRoute(rank, qp * Lanes + target));
         }
         fence<HardEvent::MTE3_S>();
-        trace.event(detail + 4);
+        trace.waveEvent(wave.index, 29);
         wave.publish(GatherReady, group * Cubes + id);
         if (id == 0) {
             for (uint32_t i = 0; i < readers; ++i) wave.wait(GatherReady, group * Cubes + i);
             wave.publish(GroupReady, group);
         }
-        trace.event(event + 3);
+        trace.waveEvent(wave.index, 5);
 #ifdef DEEPEP_EP64_CORE_TRACE
-        trace.counter(24 + group, n);
+        trace.waveValue(wave.index, 6, n);
 #endif
     }
 
@@ -803,7 +796,7 @@ struct Router : Gateway {
             incoming += remote;
             cost[t + 1] = cost[t] + foldCost(hits);
             if ((t + 1) % ReturnRows == 0 || t + 1 == width)
-                cuts.SetValue(16 + t / ReturnRows, packets);
+                cuts.SetValue(PacketOffset + t / ReturnRows, packets);
         }
         const auto workers = task.workers;
         // Reserve the first complete return window for the QP owner.
@@ -818,9 +811,7 @@ struct Router : Gateway {
         DataCopy(gm<uint32_t>(base + WaveCuts + slot * CutEntries * 4), cuts, CutEntries);
         fence<HardEvent::MTE3_S>();
         Wave{base, epoch, phaseFor(group)}.publish(PlanReady, slot);
-#ifdef DEEPEP_EP64_CORE_TRACE
-        if (group) trace.counter(124 + group, packets);
-#endif
+        if (group) trace.waveValue(phaseFor(group), 7, packets);
     }
 
     // Map visibility and FC2 completion have separate dependencies. A
@@ -829,8 +820,8 @@ struct Router : Gateway {
     {
         if (worker / 2 >= Lanes) return;
         const Wave wave{base, epoch, phase};
-        for (uint32_t g = 0; g < Hosts; ++g)
-            if (phaseFor(g) == phase) wave.wait(GroupReady, g);
+        if (phase == 0) wave.wait(GroupReady, 0);
+        wave.wait(GroupReady, phase + 1);
         announce(MapReady, phase, 3);
     }
 
@@ -880,7 +871,7 @@ struct Router : Gateway {
         const auto slot = task.slice.slot();
         const Wave wave{base, epoch, phaseFor(group ? group : localGroup(stripe))};
         const uint32_t phase = wave.index;
-        const uint32_t detail = 1 + 3 * group;
+        trace.foldEvent(group, 0);
         wave.wait(PlanReady, slot);
         auto cuts = ub<uint32_t>(12544, CutEntries);
         auto slots = ub<uint32_t>(10240, MaxStripeTokens);
@@ -891,7 +882,6 @@ struct Router : Gateway {
         fence<HardEvent::MTE2_S>();
         const uint32_t begin = firstToken + cuts.GetValue(part);
         const uint32_t end = firstToken + cuts.GetValue(part + 1);
-        if constexpr (TraceWords == 256) trace.event(detail);
         uint64_t peers[Lanes];
         for (uint32_t i = 0; i < Lanes; ++i)
             peers[i] = reinterpret_cast<uint64_t>(peerBase(host() * Lanes + i));
@@ -935,13 +925,11 @@ struct Router : Gateway {
             }
             ready |= needed;
             if constexpr (TraceWords == 256)
-                if (first == begin) trace.event(detail + 1);
+                if (first == begin) trace.foldEvent(group, 1);
             auto* maps = base + WaveMap + source * Lanes * MetadataStride + first * TopK * 4;
             DataCopy(map, gm<uint32_t>(maps), DataCopyParams{Lanes, static_cast<uint16_t>(entries / 8),
                      static_cast<uint16_t>(MetadataStride / 32 - entries / 8), 0});
             fence<HardEvent::MTE2_S>();
-            if constexpr (TraceWords == 256)
-                if (first == begin) trace.event(96 + group);
             for (uint32_t slot = 0; slot < 2; ++slot) {
                 SetFlag<HardEvent::V_S>(slot);
                 SetFlag<HardEvent::V_MTE2>(slot);
@@ -964,7 +952,7 @@ struct Router : Gateway {
                         // Only the first bank has no previous vector work
                         // to overlap. Sample it without draining later banks.
                         fence<HardEvent::MTE2_S>();
-                        trace.event(124 + group);
+                        trace.foldEvent(group, 2);
                     }
                 }
                 fence<HardEvent::MTE2_V>();
@@ -999,7 +987,7 @@ struct Router : Gateway {
         }
         const uint32_t startFlag = slot * MaxFoldParts;
         wave.publish(FoldReady, startFlag + part);
-        if constexpr (TraceWords == 256) trace.event(detail + 2);
+        trace.foldEvent(group, 3);
         if (part != 0) return;
         const auto workers = task.workers;
         if (group) {
@@ -1016,21 +1004,18 @@ struct Router : Gateway {
                 }
                 // A source can reuse its inputs after the final commit.
                 // Cover readers with zero hits on this stripe as well.
-                if (last && (stripe == FirstStripes - 1 || stripe == Stripes - 1 ||
-                             (DownPhases == 3 && stripe + 1 == FirstStripes + MiddleStripes)))
+                if (last && stripe + 1 == group * Stripes / DownPhases)
                     for (uint32_t i = 0; i < Lanes; ++i)
                         wave.wait(MapReady, phase * Lanes + i);
-                if (!window) trace.event(100 + 2 * group);
-                const uint32_t limit = cuts.GetValue(16 + window);
-                trace.event(48 + window);
+                if (!window) trace.waveEvent(phase, 16);
+                const uint32_t limit = cuts.GetValue(PacketOffset + window);
                 owner.exchange<true>(limit - sent, window, sent);
 #ifdef DEEPEP_EP64_CORE_TRACE
-                trace.event(32 + window);
-                trace.counter(40 + window, limit - sent);
+                trace.waveEvent(phase, 17 + window);
+                trace.waveValue(phase, 21 + window, limit - sent);
 #endif
                 sent = limit;
             }
-            trace.event(101 + 2 * group);
         } else {
             for (uint32_t i = 1; i < workers; ++i)
                 wave.wait(FoldReady, startFlag + i);
@@ -1055,15 +1040,15 @@ struct Router : Gateway {
     {
         const Wave wave{base, epoch, 0};
         if (worker == 0) {
-            for (uint32_t g = 0; g < Hosts; ++g) wave.wait(GroupReady, g);
-            auto totals = ub<uint32_t>(4096, Hosts * 16);
+            for (uint32_t g = 0; g < GroupCount; ++g) wave.wait(GroupReady, g);
+            auto totals = ub<uint32_t>(4096, GroupCount * 16);
             fence<HardEvent::S_MTE2>();
-            DataCopy(totals, gm<uint32_t>(base + WaveCounts), Hosts * 16);
+            DataCopy(totals, gm<uint32_t>(base + WaveCounts), GroupCount * 16);
             fence<HardEvent::MTE2_S>();
             for (uint32_t e = 0; e < 16; ++e) {
                 uint32_t count = 0;
                 if (e < Experts)
-                    for (uint32_t g = 0; g < Hosts; ++g) count += totals.GetValue(16 * g + e);
+                    for (uint32_t g = 0; g < GroupCount; ++g) count += totals.GetValue(16 * g + e);
                 totals.SetValue(e, count);
             }
             fence<HardEvent::S_MTE3>();
@@ -1084,11 +1069,11 @@ struct Router : Gateway {
                 const auto packet = transfer(true, host(), peer, stripe, batch, 0, window);
                 RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
                                epoch, peer * Lanes + lane());
-                trace.event(115 + (window - firstWindow) * RemoteHosts + g - 1);
+                // Reader credits occupy slots unused by AIV1 activation.
+                if (worker % 2 && window == firstWindow) trace.waveEvent(0, 7 + g);
             }
-            trace.event(110 + g);
         }
-        trace.mark(21);
+        trace.mark(4);
         auto slots = ub<uint32_t>(0, Hosts * MaxStripeTokens);
         fence<HardEvent::S_MTE2>();
         DataCopy(slots, gm<uint32_t>(base + WaveReceive + stripe * MaxStripeTokens * 4),
@@ -1137,13 +1122,13 @@ struct Router : Gateway {
         fence<HardEvent::V_MTE3>();
         DataCopy(gm<bfloat16_t>(output + (firstToken + begin) * H * 2), result, (end - begin) * H);
         fence<HardEvent::MTE3_S>();
-        trace.mark(22);
+        trace.mark(5);
         if (worker % 2 && worker / 2 < RemoteHosts * Stripes)
             queue(remoteSlice(worker / 2)).retire();
-        trace.event(114);
+        trace.mark(6);
         releaseReaders();
         fence<HardEvent::MTE3_S>();
-        trace.mark(23);
+        trace.mark(7);
     }
 
     __aicore__ inline void combine(GM_ADDR output, uint32_t packetCount) const
@@ -1260,7 +1245,6 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
     if constexpr (!HostFold) router.dispatch(counts);
 #endif
     if constexpr (HostFold) {
-        trace.event(31);
 #ifdef __DAV_C310_CUBE__
         // Obtain the replay generation from the paired producer after
         // Sequence was written. The cube does not join a grid barrier.
@@ -1272,84 +1256,53 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             const Wave wave{base, epoch, index};
             const auto row = wave.bank() * WaveRows;
             auto* input = base + WaveInput + row * PayloadBytes;
-            const auto log = index ? trace.nextWave(index) : trace;
-            log.mark(index == 2 ? 12 : 8);
+            trace.waveEvent(index, 0);
             groupedGemm<H, 2 * I>(input, input + CodeBytes, w1, meta1, nullptr,
-                                  batch, nullptr, log, wave);
-            log.mark(index == 2 ? 14 : 10);
+                                  batch, nullptr, trace, wave);
+            trace.waveEvent(index, 3);
             groupedGemm<I, H>(base + WaveHidden + row * I / 2, base + WaveScale + row * I / ScaleGroup,
-                              w2, meta2, base + WaveDown + row * H * 2, batch, nullptr, log, wave);
-            log.mark(index == 1 && DownPhases == 3 ? 11 : 19);
+                              w2, meta2, base + WaveDown + row * H * 2, batch, nullptr, trace, wave);
+            trace.waveEvent(index, 5);
         }
 #elif defined(__DAV_C310_VEC__)
         if (router.worker % 2) router.sendInput(false);
         trace.mark(2);
 #ifdef DEEPEP_EP64_CORE_TRACE
-        trace.counter(30, epoch);
-        if (router.worker % 2) trace.counter(40, InputQueues);
-        trace.counter(98, ReturnRows);
-        trace.counter(99, batch);
+        trace.counter(8, 0x45503634);
+        trace.counter(9, DownPhases);
+        trace.counter(10, batch);
+        trace.counter(11, ReturnRows);
 #endif
-        // A MapReady line remains valid for the entire wave. Reuse each
-        // worker's observed lanes across both groups of the same wave.
-        uint32_t firstReady = 0, secondReady = 0;
         if (router.worker % 2 == 0) {
             asc_sync_intra_arrive(PIPE_MTE3, LaunchCredit);
             router.gatherSource(0);
             router.planSource(0);
-            router.activate(clamp, nullptr, {base, epoch, 0});
-            trace.mark(19);
-            for (uint32_t index = 1; index < DownPhases; ++index) {
-                router.trace = trace.nextWave(index);
-                router.announceMaps(index);
-                router.trace.event(16 + index);
+            for (uint32_t index = 0; index < DownPhases; ++index) {
+                if (index) router.announceMaps(index);
                 router.activate(clamp, nullptr, {base, epoch, index});
-                router.trace.mark(index == 1 && DownPhases == 3 ? 13 : 19);
             }
         } else {
             router.gatherSource(1);
             router.sendInput(true);
             router.planSource(1);
             router.announceMaps(0);
-            trace.nextWave().event(17);
-            router.gatherSource(2);
-            router.planSource(2);
-            // AIV0 can consume the middle projection as soon as G2 is
-            // ready. Fetch the final group concurrently on the odd AIVs.
-            if (router.worker / 2 >= EarlyOwners) {
-                router.gatherSource(3);
-                router.planSource(3);
+            // Keep two groups of GETs in front of the return pipeline.
+            // Only the final return needs assistance from even vector cores.
+            for (uint32_t group = 2; group <= DownPhases; ++group) {
+                router.gatherSource(group);
+                router.planSource(group);
+                if (group > 2) {
+                    uint32_t ready = 0;
+                    router.foldSource(group - 2, ready);
+                }
             }
-            trace.mark(19);
-            router.trace = trace.nextWave();
-            router.trace.mark(19);
-            router.foldSource(1, firstReady);
+            uint32_t ready = 0;
+            router.foldSource(DownPhases - 1, ready);
         }
-        router.trace.mark(20);
-        // Odd AIVs have W1 results while the paired AIVs still run W2.
-        // They own only nonzero parts of local stripes, so none can wait
-        // for the final publisher before contributing to remote stripes.
-        const uint32_t local = localGroup(foldTask(router.worker, 0).slice.stripe);
-        const bool earlyLocal = router.worker % 2 && local == 0;
-        if (earlyLocal) {
-            router.foldSource(0, firstReady);
-            router.trace.event(27);
-        }
-        // W2 is now usable while AIV0 is feeding the last activation.
-        // Its producers are all odd, including every return QP owner.
-        if (!oddFoldOnly(2) || router.worker % 2)
-            router.foldSource(2, secondReady);
-        router.trace.event(24);
-        if constexpr (DownPhases == 3) secondReady = 0;
-        router.foldSource(3, secondReady);
-        router.trace.event(25);
-        if (!earlyLocal) {
-            // Reuse observations only within a phase. A stripe from
-            // the middle wave uses a different set of inverse maps.
-            uint32_t localReady = !local ? firstReady : phaseFor(local) == phaseFor(3) ? secondReady : 0;
-            router.foldSource(0, localReady);
-        }
-        router.trace.mark(16);
+        uint32_t lastReady = 0, localReady = 0;
+        router.foldSource(DownPhases, lastReady);
+        router.foldSource(0, localReady);
+        trace.mark(3);
         router.finishSources(output, counts);
 #endif
         return;

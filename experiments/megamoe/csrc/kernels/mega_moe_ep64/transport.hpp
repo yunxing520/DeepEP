@@ -28,27 +28,27 @@ __aicore__ inline uint32_t pairTraceSlot(uint32_t tile)
 
 struct StageTrace {
     __gm__ uint64_t* row;
-    uint32_t phase = 0;
-
-    __aicore__ inline StageTrace nextWave(uint32_t index = 1) const
+    // A full trace has a 16-word launch/retirement header, followed
+    // by 30 independent timestamps or counters per compute wave.
+    __aicore__ inline void waveEvent(uint32_t wave, uint32_t field) const
     {
-        if constexpr (TraceWords == 256) return {row + 128, index};
-        return *this;
+        if constexpr (HostFold && TraceWords == 256) event(16 + 30 * wave + field);
     }
 
-    // Split the second trace page between the two shorter waves. A phase
-    // boundary is recorded even for skewed experts exceeding the tile log.
+    __aicore__ inline void waveValue(uint32_t wave, uint32_t field, uint64_t value) const
+    {
+        if constexpr (HostFold && TraceWords == 256) counter(16 + 30 * wave + field, value);
+    }
+
+    __aicore__ inline void foldEvent(uint32_t group, uint32_t field) const
+    {
+        if (group) waveEvent(group - 1, 12 + field);
+        else if constexpr (TraceWords == 256) event(12 + field);
+    }
+
     __aicore__ inline void tileEvent(uint32_t slot) const
     {
-#ifdef DEEPEP_EP64_CORE_TRACE
-        if (DownPhases == 3 && phase) {
-            const uint32_t offset = slot < 96 ? 30 : 16;
-            const uint32_t limit = slot < 96 ? 62 : 112;
-            if (slot >= limit) return;
-            if (phase == 2) slot += offset;
-        }
-        event(slot);
-#endif
+        if constexpr (!HostFold) event(slot);
     }
 
     __aicore__ inline void mark(uint32_t index) const

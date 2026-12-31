@@ -9,10 +9,10 @@ struct Wave {
     GM_ADDR base = nullptr;
     uint32_t epoch = 0, index = 0;
 
-    // The two tail phases own disjoint, M16-aligned spans in bank 1.
+    // All later phases own disjoint, M16-aligned spans in bank 1.
     __aicore__ inline uint32_t bank() const { return index == 0 ? 0 : 1; }
 
-    __aicore__ inline bool independent() const { return DownPhases == 3 && index != 0; }
+    __aicore__ inline bool independent() const { return index != 0; }
 
     __aicore__ inline void publish(uint32_t region, uint32_t slot) const
     {
@@ -96,11 +96,9 @@ template<bool First, uint32_t TileRows>
 struct WaveCursor {
     Wave wave;
     uint32_t part = 0, position = 0, begin = 0, pair = 0;
-    uint64_t order = 0;
 
     uint32_t otherPair = InvalidSlot;
     bool shortConsumed = false;
-    bool tailAvailable = false;
 
     __aicore__ inline bool next(uint32_t job, ProjectionJob& tile)
     {
@@ -108,15 +106,8 @@ struct WaveCursor {
         const bool single = wave.independent();
         while (part < (single ? 1U : 2U)) {
             const uint32_t group = single ? wave.index + 1 : 2 * wave.index + part;
-            const bool middle = single && group == 2;
-            if (!position) {
-                wave.wait(GroupReady, group);
-                if (middle) {
-                    auto* plan = reinterpret_cast<__gm__ uint64_t*>(wave.base + WavePlans + group * 256);
-                    order = asc_load_dev(plan + Experts);
-                }
-            }
-            const uint32_t expert = middle ? (order >> (position * 4)) & 15U : position;
+            if (!position) wave.wait(GroupReady, group);
+            const uint32_t expert = position;
             const auto current = wave.span(group, expert);
             uint32_t rows = current.count;
             SourceSpan partner{};
@@ -125,27 +116,6 @@ struct WaveCursor {
             SourceSpan selected = current;
             uint32_t local = job - begin;
             otherPair = InvalidSlot;
-            // The last two waves share a bank. When both short spans
-            // fit a pair, execute the full tile once in the middle wave.
-            // The last-wave gather runs independently on the odd AIVs.
-            if (single && rows && rows <= PairRows && FuseTailRows) {
-                if (group == 3 || rows <= FuseTailRows) {
-                    if (group == 2 && !tailAvailable) {
-                        wave.wait(GroupReady, 3);
-                        tailAvailable = true;
-                    }
-                    partner = wave.span(group ^ 1U, expert);
-                    const auto earlier = group == 2 ? current : partner;
-                    const auto later = group == 2 ? partner : current;
-                    if (earlier.count && later.count && earlier.count <= FuseTailRows &&
-                        earlier.count + later.count <= PairRows && later.row == earlier.row + earlier.count) {
-                        join = group == 2;
-                        rows = join ? earlier.count + later.count : 0;
-                        if (First && join)
-                            otherPair = wave.pairIndex(3, later.firstPair + job % columns);
-                    }
-                }
-            }
             if constexpr (First) {
                 // Start the long experts immediately. On the second pass
                 // fold short P99 tails into their partner when they fit.
