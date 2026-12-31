@@ -226,8 +226,8 @@ EP64_INLINE constexpr FoldTask foldTask(uint32_t worker, uint32_t group)
     const auto part = relative / segment.count;
     const auto slice = group ? remoteSlice(segment.first + pos) : Slice{0, pos};
     if (oddFoldOnly(group)) return {slice, part, pairs};
-    // The first half can post its windows while the even AIVs are
-    // still running SwiGLU. They join for the second half of the stripe.
+    // The odd AIVs can post the prefix while the even AIVs run SwiGLU.
+    // Give each set contiguous parts so the QP owner can submit in order.
     if (group + 1 == DownPhases)
         return {slice, part + (worker & 1 ? 0 : pairs), 2 * pairs};
     return {slice, part * 2 + ((worker & 1) ^ (group != 0)), pairs * 2};
@@ -242,11 +242,19 @@ EP64_INLINE constexpr uint32_t foldCost(uint32_t hits)
 
 template<class Costs>
 EP64_INLINE uint32_t splitStripe(const Costs& cumulative, uint32_t length,
-                                uint32_t workers, uint32_t part, uint32_t prefix = 0)
+                                uint32_t workers, uint32_t part, uint32_t prefix = 0,
+                                bool earlyFold = false)
 {
     if (!part) return 0;
     if (part == workers) return length;
-    if (prefix) {
+    if (earlyFold) {
+        // Only the penultimate fold has staggered, equally sized worker
+        // sets. Assign two cost shares to each early AIV and one to each
+        // late AIV, keeping the same row order and completion slots.
+        const uint32_t early = workers / 2;
+        part += part < early ? part : early;
+        workers += early;
+    } else if (prefix) {
         --part;
         --workers;
     }

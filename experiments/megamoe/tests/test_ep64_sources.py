@@ -212,6 +212,19 @@ int main(int argc, char**) {
                     start = end;
                 }
                 assert(start == length);
+                if (peer && stripe >= stripeCut(DownPhases - 2) && stripe < stripeCut(DownPhases - 1)) {
+                    assert(workers % 2 == 0);
+                    const auto target = (cost[length] * 2 + 1) / 3;
+                    start = 0;
+                    for (uint32_t part = 1; part <= workers; ++part) {
+                        auto stop = splitStripe(cost, length, workers, part, 0, true);
+                        assert(start <= stop && stop <= length);
+                        if (part == workers / 2)
+                            assert(cost[stop] >= target && cost[stop] <= target + TopK + 2);
+                        start = stop;
+                    }
+                    assert(start == length);
+                }
                 if (peer && stripe < FirstStripes && length >= 2 * ReturnRows) {
                     assert(workers > 1);
                     start = splitStripe(cost, length, workers, 1, ReturnRows);

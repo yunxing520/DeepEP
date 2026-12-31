@@ -813,7 +813,7 @@ struct Router : Gateway {
         // Cost-balance the remaining rows across the later producers.
         const uint32_t prefix = group == 1 && width >= 2 * ReturnRows ? ReturnRows : 0;
         for (uint32_t i = 0; i <= workers; ++i)
-            cuts.SetValue(i, splitStripe(cost, width, workers, i, prefix));
+            cuts.SetValue(i, splitStripe(cost, width, workers, i, prefix, group + 1 == DownPhases));
         const uint32_t slot = task.slice.slot();
         fence<HardEvent::S_MTE3>();
         DataCopy(gm<uint32_t>(base + WaveSlots + address), slots, MaxStripeTokens);
