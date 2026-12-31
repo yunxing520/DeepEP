@@ -36,8 +36,11 @@ void Ep64Forward(uint64_t address, uint64_t capacity, uint32_t epoch, float clam
         pointers[index] = t.data_ptr();
     };
     const auto batch = tensors[0].size(0);
-    TORCH_CHECK(batch == 4 || batch == 10 || batch == 60 || batch == 448 || batch == 512,
-                "EP64 MXFP4 supports BS4/10/60/448/512");
+    const bool original_batch = batch == 4 || batch == 10 || batch == 60 || batch == 448 || batch == 512;
+    const bool sweep_batch = batch > 0 && batch <= MegaMoeImpl::EP64::MaxBatch &&
+                             (batch <= 16 || batch % MegaMoeImpl::EP64::Stripes == 0);
+    TORCH_CHECK(original_batch || (slots == 11 && sweep_batch),
+                "EP64 supports BS4/10/60/448/512, plus BS1-16 and multiples of 8 to 512 for 10+1");
     check(0, at::kByte, {batch, MegaMoeImpl::EP64::CodeBytes});
     check(1, at::kByte, {batch, MegaMoeImpl::EP64::ScaleBytes});
     check(2, at::kInt, {batch, 8});

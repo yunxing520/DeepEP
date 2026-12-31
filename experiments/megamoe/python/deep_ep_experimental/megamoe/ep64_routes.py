@@ -82,6 +82,17 @@ def _quotas(bs, rng):
             top = [.38, .37]
         slots = np.zeros(SLOTS, dtype=int)
         slots[:len(top)] = np.rint(np.array(top) * rows).astype(int)
+        if bs <= 3:
+            # Rounding these slots independently can spend more rows than
+            # a rank owns, or turn a regular rank into a hot one.
+            if rank == busy:
+                slots[1] = round(rows * .90) - slots[0]
+            elif rank in triples:
+                slots[:3] = _apportion(np.array(top), rows)
+            elif rank in hot:
+                slots[1] = min(slots[1], rows - slots[0])
+            else:
+                slots[:2] = min(round(rows * .375), (rows - 1) // 2)
         slots[len(top):] = _apportion(rng.uniform(.5, 1.5, SLOTS - len(top)), rows - slots.sum())
         counts[rank] = rng.permutation(slots)
     return counts
@@ -138,6 +149,10 @@ def make_routes(bs, routing, seed):
     stats = metrics(routes)
     if routing == 'p99':
         for key, (low, high) in P99_LIMITS.items():
+            # BS1 has 14 hits on the busiest rank. The nearest integer
+            # to the 90% target is 13, outside the usual 88–92% interval.
+            if bs == 1 and key == 'busiest_top' and stats[key] == 13 / 14:
+                continue
             if not low <= stats[key] <= high:
                 raise ValueError(f'BS{bs} {key}={stats[key]} outside [{low}, {high}]')
     return routes, stats

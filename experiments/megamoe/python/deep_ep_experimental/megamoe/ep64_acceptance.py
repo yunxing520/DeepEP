@@ -10,7 +10,7 @@ import torch_npu  # noqa: F401
 
 from deep_ep._runtime import _host_boot_id
 from deep_ep._store import StoreGroup
-from .ep64 import BATCHES, EP64MXFP4, HOSTS, LOCAL, WORLD
+from .ep64 import BATCHES, EP64MXFP4, HOSTS, LOCAL, REPLICA_BATCHES, WORLD
 from .ep64_golden import projections
 from .ep64_routes import LOGICAL
 from .mxfp4 import check_precision
@@ -98,7 +98,7 @@ def main():
     # Accept earlier launch scripts that explicitly requested the default.
     parser.add_argument('--host-fold', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--trace', action='store_true', help='Record per-core stage cycles on a diagnostic graph')
-    parser.add_argument('--bs', type=int, nargs='+', choices=BATCHES, default=BATCHES)
+    parser.add_argument('--bs', type=int, nargs='+', choices=REPLICA_BATCHES, default=BATCHES)
     parser.add_argument('--routing', nargs='+', choices=('p99', 'balanced'), default=['p99', 'balanced'])
     args = parser.parse_args()
     if args.calls <= 3 or args.replays < 1:

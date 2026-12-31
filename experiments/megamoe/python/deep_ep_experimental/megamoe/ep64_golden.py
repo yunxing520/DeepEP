@@ -15,7 +15,7 @@ import torch
 
 from . import ep64_routes, reference
 from .benchmark import inputs, load_config
-from .ep64 import BATCHES, HIDDEN, INTERMEDIATE, LOCAL_EXPERTS, WORLD
+from .ep64 import BATCHES, HIDDEN, INTERMEDIATE, LOCAL_EXPERTS, REPLICA_BATCHES, WORLD
 from .ep64_routes import LOGICAL, PHYSICAL, SLOTS, make_routes
 
 
@@ -104,7 +104,7 @@ def main():
     parser.add_argument('--golden', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--workers', type=int, default=8)
-    parser.add_argument('--bs', type=int, nargs='+', choices=BATCHES, default=BATCHES)
+    parser.add_argument('--bs', type=int, nargs='+', choices=REPLICA_BATCHES, default=BATCHES)
     args = parser.parse_args()
     config = load_config('ep64')
     golden = load_golden(args.golden)

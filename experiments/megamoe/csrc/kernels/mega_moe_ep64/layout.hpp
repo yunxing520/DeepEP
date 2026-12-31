@@ -281,7 +281,10 @@ constexpr Transfer transfer(bool returning, uint32_t host, uint32_t remote, uint
                             uint32_t packets, uint32_t window = 0, uint32_t packetStart = 0)
 {
     const uint32_t group = activeStripes(batch) * Line;
-    const uint32_t inputChunk = (batch * TokenBytes + group - 1) / group * Line;
+    // Host-fold commits refer to complete token stripes. Rounding each
+    // transfer up to a line would skip the start of the next stripe.
+    const uint32_t inputChunk = HostFold ? batch / Stripes * TokenBytes
+                                         : (batch * TokenBytes + group - 1) / group * Line;
     if (HostFold && returning) {
         const uint32_t first = stripeBegin(batch, stripe) + packetStart;
         const uint32_t flags = WindowFlags + (window * Hosts * Stripes + stripe) * Line;

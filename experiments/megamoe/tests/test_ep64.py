@@ -10,11 +10,11 @@ import pytest
 
 from deep_ep_experimental.megamoe import golden
 from deep_ep_experimental.megamoe.benchmark import _global_routes, load_config
-from deep_ep_experimental.megamoe.ep64 import BATCHES
+from deep_ep_experimental.megamoe.ep64 import BATCHES, SWEEP_BATCHES
 from deep_ep_experimental.megamoe.ep64_routes import LOGICAL, P99_LIMITS, SLOTS, make_routes
 
 
-@pytest.mark.parametrize("bs", BATCHES)
+@pytest.mark.parametrize("bs", sorted(set(BATCHES) | set(SWEEP_BATCHES)))
 @pytest.mark.parametrize("routing", ["balanced", "p99"])
 def test_ep64_replica_routes(bs, routing):
     routes, stats = make_routes(bs, routing, load_config("ep64")["seed"])
@@ -23,13 +23,18 @@ def test_ep64_replica_routes(bs, routing):
     np.testing.assert_array_equal(LOGICAL[:, 10], np.roll(LOGICAL[:, 0], -1))
     assert np.all(np.diff(np.sort(LOGICAL.ravel()[routes], axis=2), axis=2) > 0)
     counts = np.bincount(routes.ravel(), minlength=64 * SLOTS).reshape(64, SLOTS)
-    assert counts[:, -1].sum() > 0
+    if bs > 1 or routing == "p99":
+        assert counts[:, -1].sum() > 0
     assert ((counts + 15) // 16 * 16).sum(axis=1).max() <= 8192
     if routing == "balanced":
         assert np.all(counts.sum(axis=1) == bs * 8)
         assert np.ptp(counts) <= 1
     else:
-        assert all(low <= stats[key] <= high for key, (low, high) in P99_LIMITS.items())
+        for key, (low, high) in P99_LIMITS.items():
+            if bs == 1 and key == "busiest_top":
+                assert stats[key] == 13 / 14
+            else:
+                assert low <= stats[key] <= high
         owners = routes // SLOTS
         packets = np.zeros((64, 64 * bs), dtype=bool)
         packets[owners.reshape(-1, 8), np.arange(64 * bs)[:, None]] = True
@@ -81,6 +86,7 @@ def test_ep64_dispatch_passes_through_prepacked_input(monkeypatch):
     op.runtime = SimpleNamespace(ensure_alive=lambda: None, capacity=208 << 20)
     op.address, op.stream, op.epoch, op.clamp = 512, stream, 0, 20.0
     op.host_fold = False
+    op.batches = BATCHES
     op.projections = [object() for _ in range(4)]
     op.stats = torch.empty(16, dtype=torch.int32)
     op.launch = lambda *args: calls.append(args)

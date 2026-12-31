@@ -745,7 +745,9 @@ struct Router : Gateway {
         const auto source = sourceHost(host(), task.slice.peer);
         const auto first = stripeBegin(batch, task.slice.stripe);
         const auto width = batch / Stripes;
-        const uint32_t address = (source * MaxBatch + first) * 4;
+        // Give each stripe its own aligned slot table, including when the
+        // actual number of tokens is not a multiple of eight (e.g. BS456).
+        const uint32_t address = (source * MaxBatch + task.slice.stripe * MaxStripeTokens) * 4;
         auto ids = ub<uint32_t>(0, MaxStripeTokens * TopK);
         auto own = ub<uint32_t>(4096, MaxStripeTokens * TopK);
         auto slots = ub<uint32_t>(8192, MaxStripeTokens);
@@ -781,8 +783,8 @@ struct Router : Gateway {
             cuts.SetValue(i, splitStripe(cost, width, workers, i));
         const uint32_t slot = task.slice.slot();
         fence<HardEvent::S_MTE3>();
-        DataCopy(gm<uint32_t>(base + WaveSlots + address), slots, width);
-        DataCopy(gm<uint32_t>(base + WaveReceive + address), receive, width);
+        DataCopy(gm<uint32_t>(base + WaveSlots + address), slots, MaxStripeTokens);
+        DataCopy(gm<uint32_t>(base + WaveReceive + address), receive, MaxStripeTokens);
         DataCopy(gm<uint32_t>(base + WaveCuts + slot * CutEntries * 4), cuts, CutEntries);
         fence<HardEvent::MTE3_S>();
         Wave{base, epoch, phaseFor(group)}.publish(PlanReady, slot);
@@ -854,7 +856,8 @@ struct Router : Gateway {
         auto slots = ub<uint32_t>(10240, MaxStripeTokens);
         fence<HardEvent::S_MTE2>();
         DataCopy(cuts, gm<uint32_t>(base + WaveCuts + slot * CutEntries * 4), CutEntries);
-        DataCopy(slots, gm<uint32_t>(base + WaveSlots + (source * MaxBatch + firstToken) * 4), width);
+        const auto table = source * MaxBatch + stripe * MaxStripeTokens;
+        DataCopy(slots, gm<uint32_t>(base + WaveSlots + table * 4), MaxStripeTokens);
         fence<HardEvent::MTE2_S>();
         const uint32_t begin = firstToken + cuts.GetValue(part);
         const uint32_t end = firstToken + cuts.GetValue(part + 1);
@@ -1058,9 +1061,8 @@ struct Router : Gateway {
         trace.mark(21);
         auto slots = ub<uint32_t>(0, Hosts * MaxStripeTokens);
         fence<HardEvent::S_MTE2>();
-        DataCopy(slots, gm<uint32_t>(base + WaveReceive + firstToken * 4),
-                 DataCopyParams{Hosts, static_cast<uint16_t>(width / 8),
-                                static_cast<uint16_t>((MaxBatch - width) / 8), 0});
+        DataCopy(slots, gm<uint32_t>(base + WaveReceive + stripe * MaxStripeTokens * 4),
+                 DataCopyParams{Hosts, MaxStripeTokens / 8, (MaxBatch - MaxStripeTokens) / 8, 0});
         fence<HardEvent::MTE2_S>();
         // Slots are dense within a stripe even when some hosts have no
         // contribution for a given token. One DMA per contributing host
@@ -1078,7 +1080,7 @@ struct Router : Gateway {
         for (uint32_t h = 0; h < Hosts; ++h) {
             uint32_t first = InvalidSlot, count = 0;
             for (uint32_t t = begin; t < end; ++t) {
-                const uint32_t slot = slots.GetValue(h * width + t);
+                const uint32_t slot = slots.GetValue(h * MaxStripeTokens + t);
                 uint32_t address = zero;
                 if (slot != InvalidSlot) {
                     if (!count) first = slot;

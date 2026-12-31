@@ -139,7 +139,7 @@ int main(int argc, char**) {
         for (uint32_t stripe=0; stripe<Stripes; ++stripe) {
             auto first = stripeBegin(batch, stripe);
             auto length = stripeBegin(batch, stripe+1) - first;
-            assert(length && length%8==0 && length<=MaxStripeTokens);
+            assert(length && length<=MaxStripeTokens);
             assert(stripeBegin(batch,0)==0 && stripeBegin(batch,Stripes)==batch);
             auto tx=transfer(true,0,3,stripe,batch,length);
             auto rx=transfer(true,3,0,stripe,batch,length);
@@ -214,7 +214,7 @@ int main(int argc, char**) {
     return binary
 
 
-@pytest.mark.parametrize("bs", [448, 512])
+@pytest.mark.parametrize("bs", range(448, 513, 8))
 @pytest.mark.parametrize("routing", ["balanced", "p99"])
 def test_source_schedule(planner, bs, routing):
     ids, _ = make_routes(bs, routing, 20261201)

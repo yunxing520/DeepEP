@@ -54,7 +54,7 @@ class ReplayTimer:
             raise RuntimeError('NPU clock probe failed')
         return int(self.ends[0, 0].item())
 
-    def calibrate(self):
+    def _clock_models(self):
         rank = self.group.rank()
         self.samples.zero_()
         self.stream.synchronize()
@@ -67,11 +67,20 @@ class ReplayTimer:
         if rank:
             rows = [(a, b, c, d) for (a, d), (b, c) in zip(local[rank].tolist(), server[rank], strict=True)]
             model = estimate_offset(rows)
-        models = self.group.all_gather(model, 'clock offset check')
-        if None in models:
-            raise RuntimeError(f'Failed clock calibration on ranks {[i for i, m in enumerate(models) if m is None]}')
-        self.offset = model[0]
-        return models
+        return self.group.all_gather(model, 'clock offset check')
+
+    def calibrate(self):
+        # All ranks see the same invalid set and repeat the entire calibration
+        # with a fresh generation before scheduling any timed calls.
+        for attempt in range(5):
+            models = self._clock_models()
+            failed = [i for i, model in enumerate(models) if model is None]
+            if not failed:
+                self.offset = models[self.group.rank()][0]
+                return models
+            if self.group.rank() == 0:
+                print(f'[CLOCK] Discarded calibration {attempt + 1}, failed ranks {failed}', flush=True)
+        raise RuntimeError(f'Failed clock calibration on ranks {failed}')
 
     def capture(self, batch):
         graph = torch.npu.NPUGraph()

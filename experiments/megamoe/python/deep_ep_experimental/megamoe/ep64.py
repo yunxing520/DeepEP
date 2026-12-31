@@ -12,6 +12,8 @@ TOPK = 8
 HIDDEN = 4096
 INTERMEDIATE = 1536
 BATCHES = (4, 10, 60, 448, 512)
+SWEEP_BATCHES = (*range(1, 17), *range(24, 513, 8))
+REPLICA_BATCHES = tuple(sorted(set(BATCHES) | set(SWEEP_BATCHES)))
 
 
 def check_case(model, bs):
@@ -37,8 +39,9 @@ class EP64MXFP4:
             raise ValueError("EP64 supports zero or one replica per rank")
         if host_fold and not redundant_experts:
             raise ValueError("EP64 host folding requires the 10+1 layout")
-        # The native launcher selects the two-wave kernel only for BS448/512.
+        # The native launcher uses the host-fold path from BS448 onwards.
         self.host_fold = bool(redundant_experts) if host_fold is None else host_fold
+        self.batches = REPLICA_BATCHES if redundant_experts else BATCHES
         slots = LOCAL_EXPERTS + redundant_experts
         self.clamp = normalize_clamp(activation_clamp)
         extension = _extension()
@@ -71,8 +74,8 @@ class EP64MXFP4:
             raise RuntimeError("Graph capture requires the EP64 device-side generation counter")
         if self.epoch == 0xffffffff:
             raise RuntimeError("EP64 epochs exhausted, recreate the collective runtime")
-        if x.ndim != 2 or x.shape[0] not in BATCHES:
-            raise ValueError("EP64 requires BS4/10/60/448/512")
+        if x.ndim != 2 or x.shape[0] not in self.batches:
+            raise ValueError(f"Unsupported EP64 batch size for this expert layout, expected one of {self.batches}")
         if x.dtype == getattr(torch, "float4_e2m1fn_x2", None):
             x = x.view(torch.uint8)
         if x_scale.dtype == getattr(torch, "float8_e8m0fnu", None):
