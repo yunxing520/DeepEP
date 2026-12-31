@@ -65,7 +65,7 @@ int main(int argc, char**) {
             for (uint32_t g = firstGroup; g < lastGroup; ++g) {
                 auto* ptr = reinterpret_cast<uint64_t*>(memory + WavePlans + g * 256);
                 for (uint32_t e = 0; e < Experts; ++e) {
-                    auto prev = g == 1 ? wave.span(0,e) : SourceSpan{};
+                    auto prev = g == 1 || g == DownPhases ? wave.span(g-1,e) : SourceSpan{};
                     auto span = placeSpan(row, pairs[g], spare, hits[g][e], g, prev);
                     ptr[e] = span.packed();
                     for (uint32_t i = span.row; i < span.row + span.count; ++i) {
@@ -73,6 +73,11 @@ int main(int argc, char**) {
                         owner[i] = e;
                     }
                     total += span.count;
+                }
+                if (g + 1 == DownPhases) {
+                    MiddleOrder order;
+                    for (uint32_t e=0; e<Experts; ++e) order.add(e, hits[g][e]);
+                    ptr[Experts] = order.packed();
                 }
                 assert(pairs[g] <= MaxGroupPairs);
                 wave.publish(GroupReady,g);
@@ -99,7 +104,8 @@ int main(int argc, char**) {
                         }
                         for (auto q : {producer.pair, producer.otherPair}) {
                             if (q==InvalidSlot) continue;
-                            assert(phaseFor(q / MaxGroupPairs) == phase);
+                            assert(phaseFor(q / MaxGroupPairs) == phase ||
+                                   (phase+2 == DownPhases && q == producer.otherPair && q / MaxGroupPairs == DownPhases));
                             assert(q % MaxGroupPairs < pairs[q / MaxGroupPairs]);
                             assert(asc_load_dev(reinterpret_cast<uint32_t*>(memory+PairReady+q*Line)) != epoch);
                             wave.publish(PairReady,q);

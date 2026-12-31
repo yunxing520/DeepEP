@@ -97,6 +97,8 @@ struct WaveCursor {
     Wave wave;
     uint32_t part = 0, position = 0, begin = 0, pair = 0;
 
+    uint64_t order = 0;
+    bool tailAvailable = false;
     uint32_t otherPair = InvalidSlot;
     bool shortConsumed = false;
 
@@ -106,8 +108,15 @@ struct WaveCursor {
         const bool single = wave.independent();
         while (part < (single ? 1U : 2U)) {
             const uint32_t group = single ? wave.index + 1 : 2 * wave.index + part;
-            if (!position) wave.wait(GroupReady, group);
-            const uint32_t expert = position;
+            const bool middle = group + 1 == DownPhases;
+            if (!position) {
+                wave.wait(GroupReady, group);
+                if (middle) {
+                    auto* plan = reinterpret_cast<__gm__ uint64_t*>(wave.base + WavePlans + group * 256);
+                    order = asc_load_dev(plan + Experts);
+                }
+            }
+            const uint32_t expert = middle ? (order >> (position * 4)) & 15U : position;
             const auto current = wave.span(group, expert);
             uint32_t rows = current.count;
             SourceSpan partner{};
@@ -116,6 +125,24 @@ struct WaveCursor {
             SourceSpan selected = current;
             uint32_t local = job - begin;
             otherPair = InvalidSlot;
+            // Visit independent experts first. Consult the last plan only
+            // when a short expert can actually consume its tail.
+            if (rows && ((middle && rows <= FuseTailRows) || (group == DownPhases && rows <= PairRows))) {
+                if (middle && !tailAvailable) {
+                    wave.wait(GroupReady, DownPhases);
+                    tailAvailable = true;
+                }
+                partner = wave.span(middle ? group + 1 : group - 1, expert);
+                const auto earlier = middle ? current : partner;
+                const auto later = middle ? partner : current;
+                if (earlier.count && earlier.count <= FuseTailRows && later.count &&
+                    earlier.count + later.count <= PairRows && later.row == earlier.row + earlier.count) {
+                    join = middle;
+                    rows = middle ? earlier.count + later.count : 0;
+                    if (First && join)
+                        otherPair = wave.pairIndex(DownPhases, later.firstPair + job % columns);
+                }
+            }
             if constexpr (First) {
                 // Start the long experts immediately. On the second pass
                 // fold short P99 tails into their partner when they fit.

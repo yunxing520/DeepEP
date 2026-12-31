@@ -23,6 +23,30 @@ EP64_INLINE constexpr uint32_t alignRows(uint32_t count, uint32_t unit)
 
 constexpr uint32_t ShortRows = 48;
 
+constexpr uint32_t FuseTailRows = 32;
+static_assert((DownPhases - 1) * SectorRows + PairRows <= 256);
+// Word 11 of the middle plan stores the FC1/FC2 traversal order. Each
+// nibble is a physical expert slot. Put spans which can run independently
+// before any tile that has to inspect the tail plan.
+static_assert(Experts <= 11);
+struct MiddleOrder {
+    uint64_t ready = 0, deferred = 0;
+    uint32_t readyBits = 0, deferredBits = 0;
+
+    EP64_INLINE void add(uint32_t expert, uint32_t rows)
+    {
+        if (rows > FuseTailRows) {
+            ready |= uint64_t(expert) << readyBits;
+            readyBits += 4;
+        } else {
+            deferred |= uint64_t(expert) << deferredBits;
+            deferredBits += 4;
+        }
+    }
+
+    EP64_INLINE uint64_t packed() const { return ready | (deferred << readyBits); }
+};
+
 struct SourceSpan {
     uint32_t row, count, firstPair, capacity;
 
@@ -51,8 +75,15 @@ EP64_INLINE SourceSpan placeSpan(uint32_t& cursor, uint32_t& pair, uint32_t& spa
     uint32_t row = cursor;
     uint32_t capacity = alignRows(count, 16);
     if (group > 1) {
-        // Independent waves share the second bank, but never an M16 sector.
-        cursor += capacity;
+        // Only reserve rows for spans which can be served by one Gate/Up
+        // tile. The final two waves share a sector only if they share its FC2.
+        if (group + 1 == DownPhases && count && count <= FuseTailRows) capacity = PairRows;
+        if (group == DownPhases && previous.count && previous.count <= FuseTailRows &&
+            previous.count + count <= PairRows) {
+            row = previous.row + previous.count;
+        } else {
+            cursor += capacity;
+        }
     } else if (group == 0) {
         uint32_t extra = 0;
         if (count && count <= ShortRows) extra = PairRows - capacity;
