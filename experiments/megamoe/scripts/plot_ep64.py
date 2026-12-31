@@ -37,6 +37,145 @@ SOURCE_LABELS = ['Pack', 'Input submit', 'FC1 W1 + gather', 'FC1 W2 + FC2 W1',
 SOURCE_COLORS = [COLORS[i] for i in (0, 1, 6, 7, 8, 9, 10, 11, 12)]
 WAVE_LABELS = LABELS[:6] + ['FC1 W1', 'FC2 + GET W2', 'Fold W1', 'FC1 W2', 'FC2 W2', 'Fold W2'] + LABELS[-3:]
 WAVE_COLORS = COLORS[:6] + COLORS[6:9] * 2 + COLORS[-3:]
+MULTI_MAGIC = 0x45503634
+
+
+def load_multi_case(folder, phases):
+    reports = json.loads((folder / 'diagnostics.json').read_text())
+    stamps, counters = [], []
+    offsets = 16 + np.arange(phases) * 30
+    for rank in range(64):
+        rows, totals = [], []
+        for replay in range(len(reports['replay'])):
+            with np.load(folder / 'trace' / f'rank_{rank}' / f'{replay}.npz') as archive:
+                raw = archive['cycles']
+                vec, cube = raw[:, :56], raw[:, 56:]
+                if not (vec[:, :, 9] == phases).all():
+                    raise ValueError(f'Inconsistent wave count on rank {rank}')
+                jobs = vec[:, :, offsets + 6].sum(-1)
+                active = np.zeros_like(jobs)
+                activated = np.zeros_like(jobs)
+                active[:, ::2] = vec[:, ::2, offsets + 10].sum(-1)
+                activated[:, ::2] = vec[:, ::2, offsets + 11].sum(-1)
+                if (jobs.sum(1) * 6 != activated.sum(1)).any():
+                    raise ValueError(f'Routed rows and activation jobs disagree on rank {rank}')
+                totals.append(np.stack([jobs, active, activated], axis=-1))
+                # The last FC2 per wave is a rank-wide milestone. Vector
+                # updates are still concurrent and visible on each core.
+                marks = np.concatenate([vec[:, :, :3].max(1), cube[:, :, offsets + 5].max(1),
+                                        vec[:, :, 3:8].max(1)], axis=-1)
+                if (marks <= 0).any():
+                    raise ValueError(f'Missing boundary on rank {rank}')
+                times = (marks - archive['release'][:, None]) / archive['rate']
+                rows.append(np.maximum.accumulate(times, axis=-1)[:, None, :])
+        stamps.append(np.concatenate(rows))
+        counters.append(np.concatenate(totals))
+    durations = np.concatenate([r['rank_max_us'] for r in reports['replay']])
+    return np.stack(stamps, axis=1), np.stack(counters, axis=1), durations
+
+
+def multi_events(row, core, phases, states):
+    points = []
+
+    def mark(slot, name, kind):
+        if row[slot]:
+            points.append((int(row[slot]), name, kind))
+
+    def fold(start, label):
+        mark(start, label + ' 规约准备', 'control')
+        mark(start + 1, label + ' 路由与逆映射等待', 'route')
+        mark(start + 2, label + ' 等待首批 FC2 行并读取', 'wait')
+        mark(start + 3, label + ' 后续行读取、加权与量化', 'fold')
+
+    cube = core >= 56
+    if not cube:
+        mark(1, '打包与发布', 'transfer')
+        mark(2, '首批发送阶段结束', 'control')
+        mark(42, '等待输入条带与发送队列', 'wait')
+        mark(43, '提交输入 PUT', 'transfer')
+    for phase in range(phases):
+        base = 16 + phase * 30
+        prefix = f'W{phase + 1} '
+        if cube:
+            mark(base, prefix + '准备启动', 'control')
+            mark(base + 1, prefix + '等待 FC1 输入与调度', 'wait')
+            mark(base + 2, prefix + 'FC1 与 FIX 写回', 'fc1')
+            mark(base + 3, prefix + '回收双缓冲', 'pair')
+            mark(base + 4, prefix + '等待激活与 FC2 调度', 'pair')
+            for tile in range(24):
+                mark(base + 6 + tile, prefix + f'FC2 发布块 {tile + 1}', 'fc2')
+            mark(base + 5, prefix + 'FC2 收尾', 'fc2')
+            continue
+        if core % 2 or phase == 0:
+            mark(base, prefix + '准备 GET', 'control')
+            mark(base + 25, prefix + '等待 RoCE 输入提交', 'wait')
+            mark(base + 1, prefix + '等待首批源数据', 'wait')
+            mark(base + 2, prefix + '输入到齐与路由 GET', 'transfer')
+            mark(base + 3, prefix + '专家直方图', 'route')
+            mark(base + 28, prefix + '预取与等待直方图', 'sync')
+            mark(base + 4, prefix + '行偏移与排布', 'route')
+            mark(base + 29, prefix + 'MXFP4 搬运与逆映射', 'transfer')
+            mark(base + 5, prefix + '发布输入就绪', 'sync')
+        if core % 2 == 0:
+            mark(base + 7, prefix + '发布映射与激活准备', 'control')
+            mark(base + 8, prefix + '等待首个 Gate/Up', 'pair')
+            mark(base + 9, prefix + 'SwiGLU、H256 与后续配对等待', 'activation')
+        fold(base + 12, prefix)
+        mark(base + 16, prefix + '等待首窗口规约完成', 'wait')
+        for window in range(4):
+            mark(base + 17 + window, prefix + f'窗口 {window + 1} 就绪并提交 PUT', 'transfer')
+    if not cube:
+        fold(12, '机内')
+        mark(3, '进入最终汇总', 'control')
+        if core % 2:
+            for peer in range(3):
+                mark(24 + peer, f'等待远端 {peer + 1} 首窗口', 'wait')
+        mark(4, '等待回传及机内结果', 'wait')
+        mark(5, '解码并写回', 'fold')
+        mark(6, '回收发送队列', 'wait')
+        mark(7, '释放机内读取权', 'sync')
+    result = [int(row[0])]
+    for end, name, kind in sorted(points, key=lambda x: x[0]):
+        if end < result[-1]:
+            raise ValueError(f'Invalid W{phases} timestamp for core {core} at {name}')
+        if end > result[-1]:
+            result.extend((states.setdefault((name, kind), len(states)), end))
+    return result
+
+
+def multi_transfers(stamps, times, rank, phases):
+    host, lane = divmod(rank, 16)
+    batch, width = map(int, stamps[0, 10:12])
+    result = []
+    for owner in range(24):
+        worker = owner * 2 + 1
+        stripe, peer = divmod(owner, 3)
+        starts = [16 + w * 30 for w in range(phases)]
+        phase, = [w for w, start in enumerate(starts) if stamps[worker, start + 16]]
+        start = starts[phase]
+        observer = (owner - 3 * (phase * 8 // phases)) * 2 + 1
+        count = (stripe_tokens(batch, stripe) + width - 1) // width
+        rows = stamps[worker, start + 21:start + 21 + count]
+        if rows.sum() != stamps[worker, start + 7]:
+            raise ValueError(f'Incorrect window sizes for rank {rank}, worker {worker}')
+        for window, n in enumerate(rows):
+            result.append(dict(rank=rank, worker=worker, peer=(host + peer + 1) % 4 * 16 + lane,
+                               segment=phase + 1, stripe=stripe, qp=stripe + 1, window=window,
+                               input_put_ns=int(times[worker, 43]), input_observed_ns=int(times[observer, start + 25]),
+                               return_bytes=int(n) * 4160, put_ns=int(times[worker, start + 17 + window]),
+                               cq_ns=int(times[worker, 6])))
+    # Every reader records when it has seen all commits needed for its
+    # output. This is an upper bound on the observation for each peer.
+    bounds = []
+    for stripe in range(8):
+        tokens = stripe_tokens(batch, stripe)
+        values = []
+        for start in range(0, tokens, width):
+            readers = [stripe + i * 8 for i in range(7)
+                       if i * tokens // 7 < start + width and (i + 1) * tokens // 7 > start]
+            values.append([int(times[readers, 4].min())] * 3)
+        bounds.append(values)
+    return result, bounds
 
 
 def load_case(folder, boundaries):
@@ -511,7 +650,7 @@ def transfer_progress(transfers, arrivals):
     report = dict(bytes_by_host=by_host, busiest_host=busiest)
     report['last_input_observed_ns'] = [
         max(t['input_observed_ns'] for t in transfers if t['segment'] == group)
-        for group in (1, 2, 3)
+        for group in sorted({item['segment'] for item in transfers})
     ]
     for key, items in [('global', transfers), ('busiest', [t for t in transfers if t['rank'] // 16 == busiest])]:
         total = sum(t['return_bytes'] for t in items)
@@ -534,6 +673,18 @@ def core_sample(folder, sample, host_fold):
             stamps = archive['cycles'][call].astype(np.int64)
             if stamps.shape[1] == 24:
                 return None
+            multi = host_fold and stamps[0, 8] == MULTI_MAGIC
+            release = int(archive['release'][call])
+            rows = np.where(stamps, np.rint((stamps - release) * (1000 / archive['rate'])), 0)
+            if multi:
+                phases = int(stamps[0, 9])
+                sends, bounds = multi_transfers(stamps, rows, rank, phases)
+                transfers.extend(sends)
+                arrivals.append(bounds)
+                packets.append(sum(item['return_bytes'] for item in sends) // 4160)
+                tracks = [multi_events(row, i, phases, states) for i, row in enumerate(rows)]
+                ranks.append(tracks[56:] + tracks[:56])
+                continue
             if host_fold and stamps.shape[1] == 256:
                 if stamps[0, 30] and stamps[0, 31]:
                     packets.append(int(stamps[:56, 125:128].sum()))
@@ -541,8 +692,6 @@ def core_sample(folder, sample, host_fold):
                     packets.append(int(stamps[1:56:2, 94:97].sum()))
                 else:
                     packets.append(int(stamps[:56, [99, 227]].sum()))
-            release = int(archive['release'][call])
-            rows = np.where(stamps, np.rint((stamps - release) * (1000 / archive['rate'])), 0)
             if (host_fold and stamps.shape[1] == 256 and stamps[0, 31] and stamps[0, 30]):
                 transfers.extend(sliced_transfers(stamps, rows, rank))
                 # Multiple AIVs decode the same stripe. Use the first observation
@@ -553,6 +702,9 @@ def core_sample(folder, sample, host_fold):
     result = dict(states=list(states), ranks=ranks, replay=replay, call=call + reports['discarded_per_replay'])
     if transfers:
         result['progress'] = transfer_progress(transfers, arrivals)
+        if multi:
+            result['progress']['receive_upper_bound'] = True
+            result['waves'] = phases
         result['transfers'] = transfers
     if any(packets):
         result['roce_return_rows'] = packets
@@ -562,11 +714,14 @@ def core_sample(folder, sample, host_fold):
 def draw(folder, pdf, timelines, labels, host_fold):
     with np.load(folder / 'trace/rank_0/0.npz') as archive:
         waves = host_fold and archive['cycles'].shape[-1] == 256
-        grouped = waves and bool(archive['cycles'][0, 0, 31])
+        multi = waves and archive['cycles'][0, 0, 8] == MULTI_MAGIC
+        if multi:
+            phases = int(archive['cycles'][0, 0, 9])
+        grouped = waves and not multi and bool(archive['cycles'][0, 0, 31])
         sliced = grouped and bool(archive['cycles'][0, 0, 30])
         cooperative = grouped and bool(archive['cycles'][0, 0, 152])
         three_phases = sliced and bool(archive['cycles'][0, 0, 141])
-        early = waves and bool(archive['cycles'][0, 0, 47])
+        early = waves and not multi and bool(archive['cycles'][0, 0, 47])
         interleaved = waves and bool(archive['cycles'][0, 0, 100])
         local_with_fc2 = waves and bool(archive['cycles'][0, 0, 167])
     boundaries, colors = BOUNDARIES, COLORS
@@ -593,7 +748,13 @@ def draw(folder, pdf, timelines, labels, host_fold):
                   'Remote fold 2', 'Remote fold 3', 'Local fold', 'Return wait', 'Decode', 'CQ + readers']
     if three_phases:
         labels[3:6] = ['W2/W3 activation + GET', 'First fold + W3 FC2', 'Remote fold 2']
-    stamps, counters, durations = load_case(folder, boundaries)
+    if multi:
+        labels = ['Pack', 'Input window'] + [f'W{w + 1} FC2' for w in range(phases)]
+        labels.extend(['Remaining fold', 'Return wait', 'Decode', 'CQ', 'Readers'])
+        colors = COLORS[:2] + [COLORS[6 + w % 2] for w in range(phases)] + COLORS[8:13]
+        stamps, counters, durations = load_multi_case(folder, phases)
+    else:
+        stamps, counters, durations = load_case(folder, boundaries)
     frontier = stamps.max(axis=(1, 2))
     elapsed = frontier[:, -1]
     # Choose a single measured invocation. Independent per-rank medians
@@ -606,7 +767,7 @@ def draw(folder, pdf, timelines, labels, host_fold):
                                    ranks=latest.round(3).tolist(), frontier=frontier[typical].round(3).tolist())
     timelines[folder.name].update(cores=core_sample(folder, typical, host_fold), labels=labels, colors=colors)
     stages = np.diff(frontier, axis=-1)
-    if sliced:
+    if sliced or multi:
         # Use whole invocations across all 64 ranks for each latency percentile.
         tail99 = int(np.argmin(np.abs(durations - np.percentile(durations, 99))))
         for label, index in [('P99', tail99), ('max', tail)]:

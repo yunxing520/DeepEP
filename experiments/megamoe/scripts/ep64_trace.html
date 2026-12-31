@@ -185,6 +185,7 @@ function show(name) {
     const choice = data.cases[name].selection || 'P50';
     const stats = [['全卡耗时 P50',us(p50)+' µs'],['选中调用',us(measured)+' µs'],
                    ['样本类型',choice],['最晚完成卡','Rank '+ranks.findIndex(r=>r.at(-1)===end)]];
+    if (cores?.waves) stats.push(['计算波数',cores.waves]);
     if (cores?.roce_return_rows) {
         const sum = cores.roce_return_rows.reduce((a,b)=>a+b,0);
         stats.push(['每卡平均跨机回传',us(sum/64)+' 行']);
@@ -205,8 +206,9 @@ function show(name) {
         el('progress').append(title);
         for (const [key, label] of [['global', '全局'], ['busiest', '最忙主机 ' + progress.busiest_host]]) {
             const summary = document.createElement('p');
+            const received = progress.receive_upper_bound ? '　接收端至少已观察 ' : '　接收端已观察 ';
             summary.textContent = label + '　提交 ' + percentages(progress[key].put_ns)
-                + '　接收端已观察 ' + percentages(progress[key].receive_ns);
+                + received + percentages(progress[key].receive_ns);
             el('progress').append(summary);
         }
     }
