@@ -82,17 +82,13 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
     constexpr bool first = N == 2 * I;
     // FC1 has room for two complete 112x256 FP32 accumulators. Use
     // separate FIX credits for Gate and Up to keep MMAD issuing.
-    constexpr bool alternateC = HostFold && first && M <= 128;
-    constexpr uint32_t gateK = 1024;
-    constexpr uint32_t downK = 768;
+    constexpr bool alternateC = false;
+    constexpr uint32_t gateK = 512;
+    constexpr uint32_t downK = 512;
     constexpr uint32_t transferK = HostFold ? (first ? gateK : downK) : 512;
     constexpr uint32_t scaleTiles = HostFold ? K / transferK : 8;
     static_assert(!HostFold || K % transferK == 0);
-    constexpr uint32_t gateStages = 3;
-    constexpr uint32_t downStages = 3;
-    constexpr uint32_t stages = HostFold && transferK == 512 ? (first ? gateStages : downStages) : 2;
-    using Policy = Catlass::Gemm::MmadMx<Arch, !alternateC, scaleTiles, alternateC ? 2 : 1,
-                                         false, stages, stages>;
+    using Policy = Catlass::Gemm::MmadMx<Arch, !alternateC, scaleTiles, alternateC ? 2 : 1>;
     using L1 = tla::Shape<tla::Int<M>, tla::Int<256>, tla::Int<transferK>>;
     using L0 = tla::Shape<tla::Int<M>, tla::Int<256>, tla::Int<256>>;
     constexpr uint32_t rowStride = Replica && first ? PayloadBytes * 2 : K;

@@ -421,19 +421,15 @@ struct Router : Gateway {
                 WaitFlag<HardEvent::MTE3_V>(0);
                 WaitFlag<HardEvent::MTE3_V>(1);
                 fence<HardEvent::MTE3_S>();
-            }
-#ifdef DEEPEP_EP64_TRACE
-            // End activation at the hidden DMA, before any waiting for
-            // neighboring Gate/Up columns in the same release group.
-            active += GetSystemCycle() - startCycle;
-            rows += block.count;
-            trace.tileEvent(pairTraceSlot(job / workers) + 2);
-#endif
-            if constexpr (HostFold) {
                 wave.publishPair(cursor.schedule.pair);
                 if (cursor.schedule.otherPair != InvalidSlot)
                     wave.publishPair(cursor.schedule.otherPair);
             }
+#ifdef DEEPEP_EP64_TRACE
+            active += GetSystemCycle() - startCycle;
+            rows += block.count;
+            trace.tileEvent(pairTraceSlot(job / workers) + 2);
+#endif
         }
         if constexpr (HostFold) {
             asc_sync_intra_wait(PIPE_MTE2, DrainedCredit);

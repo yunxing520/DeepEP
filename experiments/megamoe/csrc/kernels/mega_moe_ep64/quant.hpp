@@ -132,7 +132,7 @@ __simd_vf__ inline void padScales(__ubuf__ int32_t* src, __ubuf__ int32_t* dst)
 // Each vector holds 16 rows of eight scale exponents. Up to two
 // vectors fit below the paired Gate/Up workspace. The full 32-row
 // mode shares the output bank, retaining overlap with rotation.
-constexpr uint32_t QuantRows = HostFold ? 24 : 16;
+constexpr uint32_t QuantRows = HostFold ? 32 : 16;
 constexpr uint32_t ScalePerBlock = Rotation / ScaleGroup;
 constexpr uint32_t HiddenOffset = HostFold ? 512 : 8192;
 constexpr uint32_t QuantBanks = QuantRows > 24 ? 1 : 2;
