@@ -80,15 +80,14 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
     using F4 = float4_e2m1x2_t;
     using Scale = float8_e8m0_t;
     constexpr bool first = N == 2 * I;
-    // FC1 has room for two complete 112x256 FP32 accumulators. Use
-    // separate FIX credits for Gate and Up to keep MMAD issuing.
-    constexpr bool alternateC = false;
-    constexpr uint32_t gateK = 512;
-    constexpr uint32_t downK = 512;
-    constexpr uint32_t transferK = HostFold ? (first ? gateK : downK) : 512;
-    constexpr uint32_t scaleTiles = HostFold ? K / transferK : 8;
+    // Gate and Up consume the same A tile in immediate succession. Four
+    // 1024-wide strips retain all of K; B continues to alternate buffers.
+    constexpr bool retainGateInput = HostFold && first;
+    constexpr uint32_t transferK = retainGateInput ? 1024 : 512;
+    constexpr uint32_t scaleTiles = retainGateInput ? 1 : (HostFold ? K / transferK : 8);
+    constexpr uint32_t inputStages = retainGateInput ? K / transferK : 2;
     static_assert(!HostFold || K % transferK == 0);
-    using Policy = Catlass::Gemm::MmadMx<Arch, !alternateC, scaleTiles, alternateC ? 2 : 1>;
+    using Policy = Catlass::Gemm::MmadMx<Arch, true, scaleTiles, 1, retainGateInput, inputStages>;
     using L1 = tla::Shape<tla::Int<M>, tla::Int<256>, tla::Int<transferK>>;
     using L0 = tla::Shape<tla::Int<M>, tla::Int<256>, tla::Int<256>>;
     constexpr uint32_t rowStride = Replica && first ? PayloadBytes * 2 : K;
