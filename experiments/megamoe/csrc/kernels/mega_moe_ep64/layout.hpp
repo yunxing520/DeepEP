@@ -26,7 +26,7 @@ constexpr uint32_t FirstSubmit = 5;
 constexpr uint32_t LocalFirst = 6;
 constexpr uint32_t MaxGatherStripes = 14;
 static_assert(LocalFirst + 2 == Stripes);
-static_assert(FirstStripes && LastStripes && FirstStripes <= FirstSubmit);
+static_assert(FirstStripes > 0 && LastStripes > 0 && FirstStripes <= FirstSubmit);
 static_assert(FirstStripes + LastStripes + DownPhases - 2 <= Stripes);
 constexpr uint32_t InnerStripes = Stripes - FirstStripes - LastStripes;
 static_assert(FirstStripes * RemoteHosts <= MaxGatherStripes);
