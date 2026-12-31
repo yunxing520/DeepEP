@@ -868,7 +868,7 @@ struct Router : Gateway {
                                             uint32_t count, uint32_t entries, uint32_t bank,
                                             LocalTensor<uint32_t> flags) const
     {
-        uint64_t markers[chunkRows], data[chunkRows];
+        uint64_t markers[2 * chunkRows], data[2 * chunkRows];
         const uint32_t bankRow = bank * WaveRows;
         uint32_t pending = 0;
         for (uint32_t i = 0; i < count; ++i) {
@@ -976,15 +976,19 @@ struct Router : Gateway {
                 SetFlag<HardEvent::MTE3_V>(slot);
             }
             uint32_t inputSlot = 0, outputSlot = 0;
-            static_assert(chunkRows >= TopK && foldTokens * TopK <= 256);
+            static_assert(chunkRows >= TopK && 2 * chunkRows <= 32 && foldTokens * TopK <= 256);
+            // When the whole window fits, issue all ready reads before
+            // polling late FC2 producers. Larger windows alternate banks
+            // to overlap reads with vector reduction.
+            const uint32_t capacity = hits <= 2 * chunkRows ? 2 * chunkRows : chunkRows;
             for (uint32_t start = 0; start < stop - first;) {
-                auto rows = ub<bfloat16_t>(rowOffset + inputSlot * chunkRows * H * 2, chunkRows * H);
-                auto coeff = ub<float>(12288 + inputSlot * 64, chunkRows);
+                auto rows = ub<bfloat16_t>(rowOffset + inputSlot * chunkRows * H * 2, capacity * H);
+                auto coeff = ub<float>(12288 + inputSlot * 64, capacity);
                 WaitFlag<HardEvent::V_S>(inputSlot);
                 WaitFlag<HardEvent::V_MTE2>(inputSlot);
                 const uint32_t baseHit = offsets[start];
                 uint32_t t = start + 1;
-                while (t < stop - first && offsets[t + 1] <= baseHit + chunkRows) ++t;
+                while (t < stop - first && offsets[t + 1] <= baseHit + capacity) ++t;
                 readContributions(rows, coeff, map, weights, peers, positions + baseHit,
                                   offsets[t] - baseHit, entries, wave.bank(), flags[baseHit * 8]);
                 if constexpr (TraceWords == 256) {
