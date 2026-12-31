@@ -130,12 +130,12 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
                 auto c = tensor<bfloat16_t>(y, tla::MakeLayout<bfloat16_t, Row>(HostFold ? WaveRows : Rows, N));
                 auto tc = GetTile(c, tla::MakeCoord(block.row, col), tla::MakeShape(block.count, Rotation));
                 mm(ta, tb, tc, shape, tsa, tsb);
-                if constexpr (HostFold) {
+                if constexpr (Replica) {
                     // Enqueue the next MMAD and store before collecting
                     // the previous tile. FIX_S is private to this queue.
                     if (pending != InvalidSlot) {
                         wave.publishTile(pending, previous);
-                        trace.tileEvent(96 + pending / Cubes);
+                        trace.tileEvent((HostFold ? 96 : 100) + pending / Cubes);
                     }
                     AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
                     previous = block;
@@ -144,12 +144,12 @@ __aicore__ inline void project(GM_ADDR x, GM_ADDR sx, GM_ADDR w, GM_ADDR sw, GM_
             }
         }
         if constexpr (first) trace.tileEvent(pairTraceSlot(job / Cubes) + 2);
-        else if constexpr (!HostFold) trace.tileEvent(100 + job / Cubes);
+        else if constexpr (!Replica) trace.tileEvent(100 + job / Cubes);
     }
-    if constexpr (!first && HostFold) {
+    if constexpr (!first && Replica) {
         if (pending != InvalidSlot) {
             wave.publishTile(pending, previous);
-            trace.tileEvent(96 + pending / Cubes);
+            trace.tileEvent((HostFold ? 96 : 100) + pending / Cubes);
         }
     }
     if constexpr (first) {

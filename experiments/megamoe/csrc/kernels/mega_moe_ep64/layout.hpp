@@ -240,7 +240,8 @@ static_assert(WaveRows % SectorRows == 0 && DownColumns == 16);
 constexpr uint32_t PackReady = ReplicaWorkspaceBytes - (2 * World + Vectors) * Line;
 constexpr uint32_t MetadataPackers = Vectors - Stripes;
 static_assert(Vectors % Stripes == 0);
-static_assert(!HostFold || WaveEnd <= PackReady);
+static_assert(!Replica || WaveEnd <= PackReady);
+static_assert(!Replica || FoldPlan + MaxSlots * sizeof(uint32_t) <= WaveFlags);
 static_assert(Hosts * Stripes <= Vectors && Lanes <= Vectors);
 static_assert(TokenBytes == 2240 && PacketBytes == 4160);
 

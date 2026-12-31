@@ -83,6 +83,7 @@ def core_events(row, cube, host_fold, states):
     # the interval end and an index into the shared activity dictionary.
     result = [int(row[0])]
     waves = host_fold and len(row) == 256
+    row_stream = not host_fold and bool(row[36])
     interleaved = waves and not cube and bool(row[100])
     prefix = ""
 
@@ -344,12 +345,15 @@ def core_events(row, cube, host_fold, states):
             until(9, '等待配对 AIV 收尾', 'pair')
         else:
             until(9, '向量任务收尾', 'control')
-        until(10, '等待 FC1 与量化同步', 'sync')
+        if row_stream:
+            until(10, '切换到按行消费', 'control')
+        else:
+            until(10, '等待 FC1 与量化同步', 'sync')
         if cube:
             for slot in range(100, 128):
                 if not row[slot]:
                     break
-                until(slot, 'FC2 分块计算', 'fc2')
+                until(slot, '等待 Hidden 与 FC2 分块计算' if row_stream else 'FC2 分块计算', 'fc2')
             until(11, 'FC2 收尾', 'fc2')
         elif waves and wave == 0 and not interleaved:
             if row[44]:
@@ -364,7 +368,10 @@ def core_events(row, cube, host_fold, states):
             until(11, '本机归并收尾', 'control')
         else:
             until(11, '规划回传', 'route')
-        until(12, '等待 FC2 同步', 'sync')
+        if row_stream:
+            until(12, '切换到回传', 'control')
+        else:
+            until(12, '等待 FC2 同步', 'sync')
         if waves and not cube:
             until(36, '准备本机同步', 'control')
             until(37, '等待本卡计算完成', 'sync')
@@ -400,7 +407,7 @@ def core_events(row, cube, host_fold, states):
             until(13, '等待本机全部贡献', 'sync')
             until(34, '主机聚合与 INT8 量化', 'fold')
         else:
-            until(13, '逐卡归并与 PUT', 'fold')
+            until(13, '等待 FC2 行、归并与 PUT' if row_stream else '逐卡归并与 PUT', 'fold')
             until(31, '发送完成通知', 'transfer')
             until(32, '等待本机返回行', 'wait')
         if not waves:

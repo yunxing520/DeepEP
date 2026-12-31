@@ -14,7 +14,7 @@ struct ProjectionCursor {
     __gm__ uint32_t* counts;
     uint32_t batch;
     WaveCursor<First, TileRows> schedule{};
-    uint32_t expert = 0, firstJob = 0, firstRow = 0;
+    uint32_t expert = 0, firstJob = 0, firstRow = 0, firstPair = 0;
 
     __aicore__ inline bool next(uint32_t job, ProjectionJob& block)
     {
@@ -32,9 +32,19 @@ struct ProjectionCursor {
                 const uint32_t offset = (job - firstJob) / columns * TileRows;
                 const uint32_t left = rows - offset;
                 block = {expert, firstRow + offset, left < TileRows ? left : TileRows, job % columns * Rotation};
+                if constexpr (!First) {
+                    // Small batches use consecutive FC1 tiles per expert.
+                    // A down tile needs only the hidden rows it consumes.
+                    for (uint32_t pos = offset; pos < offset + block.count; pos += PairRows) {
+                        const auto start = firstPair + pos / PairRows * PairColumns;
+                        for (uint32_t col = PairGroup - 1; col < PairColumns; col += PairGroup)
+                            schedule.wave.wait(PairReady, start + col);
+                    }
+                }
                 return true;
             }
             firstJob += jobs;
+            firstPair += (rows + PairRows - 1) / PairRows * PairColumns;
             firstRow += (rows + 15) / 16 * 16;
             ++expert;
         }
@@ -357,6 +367,7 @@ struct Router : Gateway {
         if (remote == host()) {
             fence<HardEvent::S_MTE3>();
             DataCopy(gm<uint32_t>(base + FoldPlan + start * TopK * 4), order, tokens * TopK);
+            if constexpr (Replica) fence<HardEvent::MTE3_S>();
         }
         return counts[host()];
     }
@@ -402,7 +413,7 @@ struct Router : Gateway {
                 tile.rowLoopCount = left < QuantRows ? left : QuantRows;
                 tile.gate = reinterpret_cast<__ubuf__ bfloat16_t*>(src.GetPhyAddr()) + start * PairStride;
                 tile.up = tile.gate + Rotation;
-                if constexpr (!HostFold) {
+                if constexpr (!Replica) {
                     Activation::RunSwiGLU<bfloat16_t, false, false>(tile, {clamp});
                     PipeBarrier<PIPE_V>();
                 }
@@ -425,6 +436,9 @@ struct Router : Gateway {
                 wave.publishPair(cursor.schedule.pair);
                 if (cursor.schedule.otherPair != InvalidSlot)
                     wave.publishPair(cursor.schedule.otherPair);
+            } else if constexpr (Replica) {
+                fence<HardEvent::MTE3_S>();
+                wave.publishPair(job);
             }
 #ifdef DEEPEP_EP64_TRACE
             active += GetSystemCycle() - startCycle;
@@ -1150,13 +1164,17 @@ struct Router : Gateway {
             const uint32_t first = i;
             do {
                 const uint32_t inputRow = routes.GetValue(i) >> RowShift;
+                if constexpr (Replica) {
+                    Wave{base, epoch, 0}.wait(RowReady, inputRow / SectorRows);
+                    fence<HardEvent::S_MTE2>();
+                }
                 DataCopy(value[(i - first) * H], gm<bfloat16_t>(base + Down + inputRow * H * 2), H);
                 ++i;
             } while (i < used && (routes.GetValue(i) & ((1U << RowShift) - 1)) == key);
             fence<HardEvent::MTE2_V>();
-            asc_vf_call<foldPeak<>>(reinterpret_cast<__ubuf__ bfloat16_t*>(value.GetPhyAddr()),
-                                  reinterpret_cast<__ubuf__ float*>(coeff.GetPhyAddr()) + first,
-                                  static_cast<uint16_t>(i - first), acc);
+            foldRows(reinterpret_cast<__ubuf__ bfloat16_t*>(value.GetPhyAddr()),
+                     reinterpret_cast<__ubuf__ float*>(coeff.GetPhyAddr()) + first,
+                     static_cast<uint16_t>(i - first), acc);
             fence<HardEvent::V_MTE2>();
             PipeBarrier<PIPE_V>();
             asc_vf_call<encode>(acc, payload);
@@ -1340,21 +1358,26 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
     rendezvous();
     trace.mark(8);
 #ifdef __DAV_C310_CUBE__
+    if constexpr (Replica) epoch = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(base + Sequence));
+#endif
+    const Wave direct{base, epoch, 0};
+    if constexpr (Replica) trace.event(36);
+#ifdef __DAV_C310_CUBE__
     constexpr auto scales = Replica ? Dispatch + CodeBytes : DispatchScale;
-    groupedGemm<H, 2 * I>(base + Dispatch, base + scales, w1, meta1, nullptr, batch, counts, trace);
+    groupedGemm<H, 2 * I>(base + Dispatch, base + scales, w1, meta1, nullptr, batch, counts, trace, direct);
 #elif defined(__DAV_C310_VEC__)
-    router.activate(clamp, counts);
+    router.activate(clamp, counts, direct);
 #endif
     trace.mark(9);
-    rendezvous();
+    if constexpr (!Replica) rendezvous();
     trace.mark(10);
 #ifdef __DAV_C310_CUBE__
-    groupedGemm<I, H>(base + Hidden, base + HiddenScale, w2, meta2, base + Down, batch, counts, trace);
+    groupedGemm<I, H>(base + Hidden, base + HiddenScale, w2, meta2, base + Down, batch, counts, trace, direct);
 #elif defined(__DAV_C310_VEC__)
     const uint32_t packetCount = router.planReturns();
 #endif
     trace.mark(11);
-    rendezvous();
+    if constexpr (!Replica) rendezvous();
     trace.mark(12);
 #ifdef __DAV_C310_VEC__
     router.combine(output, packetCount);

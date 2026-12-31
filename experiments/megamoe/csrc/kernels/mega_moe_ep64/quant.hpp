@@ -42,7 +42,7 @@ __simd_vf__ inline void rotate256(__ubuf__ bfloat16_t* input, uint16_t blocks,
         __ubuf__ bfloat16_t* block = input + i * 256;
         RegTensor<float> a, b, c, d, e0, e1, o0, o1;
         RegTensor<bfloat16_t> x0, x1, x2, x3;
-        if constexpr (HostFold) {
+        if constexpr (Replica) {
             auto* row = pairs + i * PairStride;
             gatedInput(a, row, clamp);
             gatedInput(b, row + 64, clamp);
