@@ -293,6 +293,17 @@ constexpr uint32_t stripeWidth(uint32_t batch, uint32_t stripe)
 
 static_assert((MaxStripeTokens * TokenBytes) % Line == 0);
 
+// A stripe is a permutation of the 16 lanes on each host. Its inverse
+// is the same XOR, so the return PUT reaches the original source lane.
+static_assert(2 * Stripes == Lanes && (Lanes & (Lanes - 1)) == 0);
+#ifdef __NPU_DEVICE__
+__aicore__
+#endif
+constexpr uint32_t gatewayLane(uint32_t lane, uint32_t stripe)
+{
+    return HostFold ? lane ^ (stripe * 2) : lane;
+}
+
 struct Transfer {
     uint32_t src, dst, bytes, commit, wait;
 };

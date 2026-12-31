@@ -155,6 +155,10 @@ def multi_transfers(stamps, times, rank, phases):
     for owner in range(24):
         worker = owner * 2 + 1
         stripe, peer = divmod(owner, 3)
+        # Older captures have a zero mask and use the matching lane.
+        peer_lane = lane ^ int(stamps[56 + stripe, 8])
+        if not 0 <= peer_lane < 16:
+            raise ValueError(f'Invalid gateway lane on stripe {stripe}')
         phase, = [w for w, start in enumerate(starts) if stamps[worker, start + 16]]
         start = starts[phase]
         observer = observers[phase][owner - first_owner[phase]]
@@ -167,7 +171,7 @@ def multi_transfers(stamps, times, rank, phases):
         if rows.sum() != stamps[worker, start + 7]:
             raise ValueError(f'Incorrect window sizes for rank {rank}, worker {worker}')
         for window, n in enumerate(rows):
-            result.append(dict(rank=rank, worker=worker, peer=(host + peer + 1) % 4 * 16 + lane,
+            result.append(dict(rank=rank, worker=worker, peer=(host + peer + 1) % 4 * 16 + peer_lane,
                                segment=phase + 1, stripe=stripe, qp=stripe + 1, window=window,
                                input_put_ns=int(times[worker, 43]), input_observed_ns=int(times[observer, start + 25]),
                                return_bytes=int(n) * 4160, put_ns=int(times[worker, start + 17 + window]),

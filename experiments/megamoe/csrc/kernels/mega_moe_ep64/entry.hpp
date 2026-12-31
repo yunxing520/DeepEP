@@ -491,7 +491,8 @@ struct Router : Gateway {
             if (!tail && own.stripe >= LaunchStripes && own.stripe == stripe) {
                 const auto source = sourceHost(host(), own.peer);
                 const auto gate = transfer(false, host(), source, stripe % LaunchStripes, batch, 0);
-                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + gate.wait), epoch, source * Lanes + lane());
+                RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + gate.wait), epoch,
+                               gatewayRank(source, stripe % LaunchStripes));
             }
             RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + PackReady +
                            (MetadataPackers + stripe) * Line), epoch, rank);
@@ -574,7 +575,7 @@ struct Router : Gateway {
             const auto source = sourceHost(host(), slice.peer);
             const auto input = transfer(false, host(), source, slice.stripe, batch, 0);
             RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + input.wait), epoch,
-                           source * Lanes + lane());
+                           gatewayRank(source, slice.stripe));
             trace.waveEvent(wave.index, 25);
         }
         constexpr uint32_t entries = 4096;
@@ -1122,7 +1123,7 @@ struct Router : Gateway {
             for (uint32_t window = firstWindow; window <= (end - 1) / ReturnRows; ++window) {
                 const auto packet = transfer(true, host(), peer, stripe, batch, 0, window);
                 RoceWaitCommit(reinterpret_cast<__gm__ int32_t*>(base + packet.wait),
-                               epoch, peer * Lanes + lane());
+                               epoch, gatewayRank(peer, stripe));
                 // Reader credits occupy slots unused by AIV1 activation.
                 if (worker % 2 && window == firstWindow) trace.waveEvent(0, 7 + g);
             }
@@ -1326,6 +1327,10 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
         SetFlag<HardEvent::FIX_S>(0);
         WaitFlag<HardEvent::FIX_S>(0);
         epoch = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(base + Sequence));
+#ifdef DEEPEP_EP64_CORE_TRACE
+        // The first eight cube headers carry the stripe XOR masks.
+        if (GetBlockIdx() < Stripes) trace.counter(8, gatewayLane(0, GetBlockIdx()));
+#endif
         for (uint32_t index = 0; index < DownPhases; ++index) {
             const Wave wave{base, epoch, index};
             const auto row = wave.bank() * WaveRows;

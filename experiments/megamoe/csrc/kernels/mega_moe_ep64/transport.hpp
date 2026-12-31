@@ -116,6 +116,11 @@ struct Gateway {
     __aicore__ inline uint32_t host() const { return rank / Lanes; }
     __aicore__ inline uint32_t lane() const { return rank % Lanes; }
 
+    __aicore__ inline uint32_t gatewayRank(uint32_t remote, uint32_t stripe) const
+    {
+        return remote * Lanes + gatewayLane(lane(), stripe);
+    }
+
     __aicore__ inline GM_ADDR peerBase(uint32_t peer) const
     {
         if (peer == rank) return base;
@@ -156,14 +161,13 @@ struct Gateway {
         drain(route);
     }
 
-    // A rank is the gateway for its device index on each of the other three
-    // hosts. One AIV owns a (peer, QP) pair through PUT, commit and CQ drain.
+    // One AIV owns each stripe's (peer, QP) through PUT, commit and CQ drain.
     template<bool Return>
     __aicore__ inline void exchange(uint32_t packets = 0, uint32_t window = 0, uint32_t packetStart = 0) const
     {
         const uint32_t remote = worker / Stripes;
         if (remote >= Hosts || remote == host()) return;
-        const uint32_t peer = remote * Lanes + lane(), stripe = worker % Stripes;
+        const uint32_t stripe = worker % Stripes, peer = gatewayRank(remote, stripe);
         if (stripe >= activeStripes(batch)) return;
         if (Return && stripe * stripeTokens(batch) >= batch) return;
 
@@ -188,7 +192,7 @@ struct Gateway {
         const uint32_t remote = worker / Stripes, stripe = worker % Stripes;
         if (remote >= Hosts || remote == host() || stripe >= activeStripes(batch)) return;
         auto* scratch = reinterpret_cast<__ubuf__ uint8_t*>(1024);
-        RoceFinishOutstanding(remote * Lanes + lane(), scratch, stripe + 1);
+        RoceFinishOutstanding(gatewayRank(remote, stripe), scratch, stripe + 1);
     }
 
     // Each direct-path source has its own UDMA queue. Its owner can

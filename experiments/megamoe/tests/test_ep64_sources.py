@@ -40,6 +40,15 @@ alignas(512) static uint8_t memory[ReplicaWorkspaceBytes];
 
 int main(int argc, char**) {
     static_assert(WaveEnd < ReplicaWorkspaceBytes);
+    for (uint32_t stripe=0; stripe<Stripes; ++stripe) {
+        uint32_t visited = 0;
+        for (uint32_t lane=0; lane<Lanes; ++lane) {
+            const auto peer = gatewayLane(lane, stripe);
+            assert(peer < Lanes && gatewayLane(peer, stripe) == lane);
+            visited |= 1U << peer;
+        }
+        assert(visited == (1U << Lanes) - 1);
+    }
     if (argc > 1) {
         for (uint32_t group = 0; group < GroupCount; ++group) {
             for (uint32_t i = 0; i < gatherStripes(group); ++i) {
