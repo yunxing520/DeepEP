@@ -814,7 +814,7 @@ struct Router : Gateway {
         // Cost-balance the remaining rows across the later producers.
         const uint32_t prefix = group == 1 && width >= 2 * ReturnRows ? ReturnRows : 0;
         for (uint32_t i = 0; i <= workers; ++i)
-            cuts.SetValue(i, splitStripe(cost, width, workers, i, prefix, group + 1 == DownPhases));
+            cuts.SetValue(i, splitStripe(cost, width, workers, i, prefix));
         const uint32_t slot = task.slice.slot();
         fence<HardEvent::S_MTE3>();
         DataCopy(gm<uint32_t>(base + WaveSlots + address), slots, MaxStripeTokens);
@@ -1365,17 +1365,16 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.sendInput(true);
             router.planSource(1);
             router.announceMaps(0);
-            // Keep one input group ahead of combine. Non-owners can
-            // start the next GET as soon as their previous fold is
-            // visible, while QP owners drain the committed windows.
+            // Leave only the first return owners out of the third GET.
+            // W2 short spans may need the tail before starting FC1.
             for (uint32_t group = 2; group <= DownPhases; ++group) {
-                if (group > 2) {
-                    uint32_t ready = 0;
-                    router.foldSource(group - 2, ready);
-                }
                 if (group != 3 || router.worker / 2 >= FirstOwners) {
                     router.gatherSource(group);
                     router.planSource(group);
+                }
+                if (group > 2) {
+                    uint32_t ready = 0;
+                    router.foldSource(group - 2, ready);
                 }
             }
         }

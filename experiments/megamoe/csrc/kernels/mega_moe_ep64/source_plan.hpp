@@ -242,19 +242,11 @@ EP64_INLINE constexpr uint32_t foldCost(uint32_t hits)
 
 template<class Costs>
 EP64_INLINE uint32_t splitStripe(const Costs& cumulative, uint32_t length,
-                                uint32_t workers, uint32_t part, uint32_t prefix = 0,
-                                bool earlyFold = false)
+                                uint32_t workers, uint32_t part, uint32_t prefix = 0)
 {
     if (!part) return 0;
     if (part == workers) return length;
-    if (earlyFold) {
-        // Only the penultimate fold has staggered, equally sized worker
-        // sets. Assign two cost shares to each early AIV and one to each
-        // late AIV, keeping the same row order and completion slots.
-        const uint32_t early = workers / 2;
-        part += part < early ? part : early;
-        workers += early;
-    } else if (prefix) {
+    if (prefix) {
         --part;
         --workers;
     }
