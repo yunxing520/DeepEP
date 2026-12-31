@@ -95,7 +95,8 @@ __simd_vf__ inline void compactRoutes(__ubuf__ uint32_t* ids, __ubuf__ int32_t* 
 
 // Each register covers one expert on all 64 sources. Reduce the full
 // histogram and both worker prefixes from the same gathered values.
-__simd_vf__ inline void rankPrefixes(__ubuf__ uint32_t* histogram, __ubuf__ uint32_t* result, uint32_t worker)
+__simd_vf__ inline void rankPrefixes(__ubuf__ uint32_t* histogram, __ubuf__ uint32_t* result,
+                                    uint32_t worker, uint32_t contributors)
 {
     using namespace AscendC::Reg;
     auto full = CreateMask<uint32_t, MaskPattern::ALL>();
@@ -107,7 +108,7 @@ __simd_vf__ inline void rankPrefixes(__ubuf__ uint32_t* histogram, __ubuf__ uint
     MaskReg before, beforeSecond, valid;
     Compares<uint32_t, AscendC::CMPMODE::LT>(before, offsets, worker * 16, full);
     if constexpr (HostFold)
-        Compares<uint32_t, AscendC::CMPMODE::LT>(valid, offsets, Cubes * 16, full);
+        Compares<uint32_t, AscendC::CMPMODE::LT>(valid, offsets, contributors * 16, full);
     else
         Compares<uint32_t, AscendC::CMPMODE::LT>(beforeSecond, offsets, (worker + Vectors) * 16, full);
     UnalignRegForStore stream;
@@ -240,7 +241,7 @@ struct Router : Gateway {
         if constexpr (Replica) {
             fence<HardEvent::MTE2_V>();
             asc_vf_call<rankPrefixes>(reinterpret_cast<__ubuf__ uint32_t*>(hist.GetPhyAddr()),
-                                      reinterpret_cast<__ubuf__ uint32_t*>(prefixTable.GetPhyAddr()), worker);
+                                      reinterpret_cast<__ubuf__ uint32_t*>(prefixTable.GetPhyAddr()), worker, World);
             fence<HardEvent::V_S>();
         }
         if (Replica || worker == 0) {
@@ -524,7 +525,8 @@ struct Router : Gateway {
 
     __aicore__ inline void gatherSource(uint32_t group) const
     {
-        const uint32_t id = worker / 2;
+        const uint32_t readers = group == 3 ? TailReaders : Cubes;
+        const uint32_t id = worker / 2 - (Cubes - readers);
         const auto segment = segmentFor(group);
         // Use a uniform virtual pitch to assign pieces without a prefix
         // scan. Only the actual rows enter the local ID list and DMA map.
@@ -532,8 +534,8 @@ struct Router : Gateway {
         const Wave wave{base, epoch, phaseFor(group)};
         const uint32_t stripes = gatherStripes(group);
         const uint32_t total = stripes * Lanes * width;
-        const uint32_t first = id * total / Cubes;
-        const uint32_t length = (id + 1) * total / Cubes - first;
+        const uint32_t first = id * total / readers;
+        const uint32_t length = (id + 1) * total / readers - first;
         const uint32_t laneRows = stripes * width;
         const uint32_t firstLane = first / laneRows;
         const uint32_t lastLane = (first + length - 1) / laneRows;
@@ -557,7 +559,7 @@ struct Router : Gateway {
         }
         trace.event(event);
         constexpr uint32_t entries = 4096;
-        constexpr uint32_t maxPieces = (MaxGatherStripes * Lanes + Cubes - 1) / Cubes + 1;
+        constexpr uint32_t maxPieces = entries / (TopK * MaxStripeTokens) + 1;
         static_assert(((MaxGatherStripes * Lanes * MaxStripeTokens + Cubes - 1) / Cubes) * TopK <= entries);
         auto ids = ub<uint32_t>(0, entries);
         auto stripeFlags = ub<uint32_t>(16384, maxPieces * 8);
@@ -641,13 +643,13 @@ struct Router : Gateway {
         // behind the other workers' scans and the expert prefix calculation.
         uint32_t piece = 0;
         if (!direct) fetchRows(stage, hits, n < chunk ? n : chunk, inputs, spans, piece);
-        for (uint32_t i = 0; i < Cubes; ++i) wave.wait(HistogramReady, group * Cubes + i);
+        for (uint32_t i = 0; i < readers; ++i) wave.wait(HistogramReady, group * Cubes + i);
         fence<HardEvent::S_MTE2>();
         trace.event(detail + 3);
-        DataCopy(hist, gm<uint32_t>(table), Cubes * 16);
+        DataCopy(hist, gm<uint32_t>(table), readers * 16);
         fence<HardEvent::MTE2_V>();
         asc_vf_call<rankPrefixes>(reinterpret_cast<__ubuf__ uint32_t*>(hist.GetPhyAddr()),
-                                  reinterpret_cast<__ubuf__ uint32_t*>(prefixes.GetPhyAddr()), id);
+                                  reinterpret_cast<__ubuf__ uint32_t*>(prefixes.GetPhyAddr()), id, readers);
         fence<HardEvent::V_S>();
         const bool second = group % 2;
         if (second) wave.wait(LayoutReady, wave.bank());
@@ -738,7 +740,7 @@ struct Router : Gateway {
         trace.event(detail + 4);
         wave.publish(GatherReady, group * Cubes + id);
         if (id == 0) {
-            for (uint32_t i = 0; i < Cubes; ++i) wave.wait(GatherReady, group * Cubes + i);
+            for (uint32_t i = 0; i < readers; ++i) wave.wait(GatherReady, group * Cubes + i);
             wave.publish(GroupReady, group);
         }
         trace.event(event + 3);
@@ -790,8 +792,11 @@ struct Router : Gateway {
                 cuts.SetValue(16 + t / ReturnRows, packets);
         }
         const auto workers = task.workers;
+        // Reserve the first complete return window for the QP owner.
+        // Cost-balance the remaining rows across the later producers.
+        const uint32_t prefix = group == 1 && width >= 2 * ReturnRows ? ReturnRows : 0;
         for (uint32_t i = 0; i <= workers; ++i)
-            cuts.SetValue(i, splitStripe(cost, width, workers, i));
+            cuts.SetValue(i, splitStripe(cost, width, workers, i, prefix));
         const uint32_t slot = task.slice.slot();
         fence<HardEvent::S_MTE3>();
         DataCopy(gm<uint32_t>(base + WaveSlots + address), slots, MaxStripeTokens);
@@ -1293,8 +1298,10 @@ __aicore__ inline void run(GM_ADDR base, GM_ADDR x, GM_ADDR xScale, GM_ADDR ids,
             router.planSource(2);
             // AIV0 can consume the middle projection as soon as G2 is
             // ready. Fetch the final group concurrently on the odd AIVs.
-            router.gatherSource(3);
-            router.planSource(3);
+            if (router.worker / 2 >= EarlyOwners) {
+                router.gatherSource(3);
+                router.planSource(3);
+            }
             trace.mark(19);
             router.trace = trace.nextWave();
             router.trace.mark(19);

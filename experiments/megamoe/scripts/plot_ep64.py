@@ -427,6 +427,7 @@ def sliced_transfers(stamps, times, rank):
     rows = int(stamps[0, 98])
     batch = int(stamps[0, 99])
     positions = [0] * 4
+    observers = [np.flatnonzero(stamps[:56, 120 + g]) for g in range(4)]
     for owner in range(24):
         worker = 2 * owner + 1
         stripe, peer = divmod(owner, 3)
@@ -441,7 +442,8 @@ def sliced_transfers(stamps, times, rank):
         # The gather observer on this rank handles the opposite direction
         # of this QP. Its event includes any earlier commit checks.
         even_reader = group == 3 and bool(stamps[0, 15])
-        observer = 2 * positions[group] + int(not even_reader)
+        observer = int(observers[group][positions[group]]) if len(observers[group]) else (
+            2 * positions[group] + int(not even_reader))
         positions[group] += 1
         planner = worker - int(even_reader)
         input_queues = int(stamps[worker, 40])

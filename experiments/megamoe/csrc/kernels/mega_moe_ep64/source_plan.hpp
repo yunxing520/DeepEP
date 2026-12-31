@@ -164,6 +164,13 @@ EP64_INLINE constexpr uint32_t gatherStripes(uint32_t group)
     return group == 1 ? count : count + (group == 2 ? LocalMiddle : LocalTail);
 }
 
+// The first input queues have already sent everything before G2 ends.
+// Their owners can fold a prefix while other odd AIVs fetch G3.
+constexpr uint32_t EarlyOwners = FirstStripes * RemoteHosts;
+constexpr uint32_t TailReaders = Cubes - EarlyOwners;
+static_assert(TailReaders >= Lanes && TailReaders >= segmentFor(3).count);
+static_assert(gatherStripes(3) * Lanes * MaxStripeTokens * TopK <= TailReaders * MaxSlots);
+
 EP64_INLINE constexpr Slice gatherSlice(uint32_t group, uint32_t position)
 {
     if (!group) return {0, position};
@@ -201,11 +208,17 @@ EP64_INLINE constexpr uint32_t foldCost(uint32_t hits)
 
 template<class Costs>
 EP64_INLINE uint32_t splitStripe(const Costs& cumulative, uint32_t length,
-                                uint32_t workers, uint32_t part)
+                                uint32_t workers, uint32_t part, uint32_t prefix = 0)
 {
+    if (!part) return 0;
     if (part == workers) return length;
-    const uint32_t target = (cumulative[length] * part + workers / 2) / workers;
-    uint32_t stop = 0;
+    if (prefix) {
+        --part;
+        --workers;
+    }
+    const uint32_t cost = cumulative[length] - cumulative[prefix];
+    const uint32_t target = cumulative[prefix] + (cost * part + workers / 2) / workers;
+    uint32_t stop = prefix;
     while (stop < length && cumulative[stop] < target) ++stop;
     return stop;
 }

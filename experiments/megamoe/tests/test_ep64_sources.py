@@ -204,7 +204,10 @@ int main(int argc, char**) {
                         const auto task = foldTask(worker, group);
                         if (task.slice.slot() != slice.slot()) continue;
                         const auto owner = peer ? slice.owner() : stripe;
-                        if (worker / 2 == owner && worker % 2 == (group != 0)) ++planners;
+                        if (worker / 2 == owner && worker % 2 == (group != 0)) {
+                            if (group == 3) assert(worker / 2 >= EarlyOwners);
+                            ++planners;
+                        }
                         if (oddFoldOnly(group) && worker % 2 == 0) continue;
                         assert(task.workers <= MaxFoldParts && task.part < task.workers);
                         assert(!(mask & (1U << task.part)));
@@ -222,6 +225,17 @@ int main(int argc, char**) {
                     start = end;
                 }
                 assert(start == length);
+                if (peer && stripe < FirstStripes && length >= 2 * ReturnRows) {
+                    assert(workers > 1);
+                    start = splitStripe(cost, length, workers, 1, ReturnRows);
+                    assert(start == ReturnRows);
+                    for (uint32_t part = 2; part <= workers; ++part) {
+                        auto stop = splitStripe(cost, length, workers, part, ReturnRows);
+                        assert(start <= stop && stop <= length);
+                        start = stop;
+                    }
+                    assert(start == length);
+                }
             }
         }
     }
